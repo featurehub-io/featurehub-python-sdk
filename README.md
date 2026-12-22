@@ -9,6 +9,9 @@ Versions 3.11+ of Python are supported.
 
 `pip install featurehub-sdk`
 
+The Redis feature store and the local YAML store and interceptor need extra packages, installed with the SDK's extras:
+`pip install 'featurehub-sdk[redis]'`, `pip install 'featurehub-sdk[yaml]'` (or both: `'featurehub-sdk[redis,yaml]'`).
+
 ## Upgrading from 1.x to 2.0
 
 Version 2.0 brings the SDK in line with the [FeatureHub SDK protocol](https://github.com/featurehub-io/featurehub-sdk-docs/blob/main/specs/featurehub-protocol.yaml)
@@ -45,13 +48,17 @@ specifications. Most applications need no code changes, but go through these ste
 
 3. **Check your polling intervals.** An interval must be `0` (poll once) or at least 5 seconds; anything else raises a
    `ValueError`. Check calls to `use_polling_edge_service()` and `update_interval()`, `PollingEdgeService` if you create
-   it yourself, and the `FEATUREHUB_CONNECT_INTERVAL` environment variable in every environment you deploy to. A
-   `Cache-Control: max-age` from the server below 5 seconds is raised to 5.
+   it yourself, and the `FEATUREHUB_CONNECT_INTERVAL` environment variable in every environment you deploy to. The
+   `Cache-Control: max-age` of FeatureHub's responses no longer changes the interval (it is for HTTP caches); an
+   environment's polling interval set in FeatureHub (`pollInterval`) does.
 
 4. **Check how you use `is_ready()`.** It is now true whenever features are held, including:
    - while a Server Evaluated context change is being fetched (the previous context's features are still served);
    - after FeatureHub has rejected the API key, if features had already been received;
    - after the environment has gone stale.
+
+   The exception is an API key rejected before any features arrived: it then stays false, even if a feature store
+   supplies some later.
 
    If you used `is_ready()` going false to detect a rejected key, use `config.repository().readiness`,
    `connection_failed` or `environment_stale`, or register a listener (see
@@ -62,17 +69,29 @@ specifications. Most applications need no code changes, but go through these ste
    FeatureHub Admin console, look for strategies that:
    - **stack percentage rollouts** (two or more percentage strategies on one feature). In 1.x only the first was ever
      applied, so users in the later ones got the default value; they now get the later strategy's value.
-   - use **`NOT_EQUALS` or `EXCLUDES` on a semantic version with more than one value.** These now match if the version
-     is unequal to *any* of the values, which is almost always true. If you meant "none of these versions", use one
-     value per strategy, or `EQUALS` on the versions you want and order the strategies accordingly.
-   - use **`BOOLEAN`** attributes. Only `True` or the exact string `"true"` is true, so `"True"` (for example from
-     `str(True)`) or `"TRUE"` is now false. Pass Python booleans instead.
+   - use **`SEMANTIC_VERSION`** attributes. Versions are now [SemVer 2.0.0](https://semver.org): pre-releases are
+     understood (`1.2.3-beta` is below `1.2.3`), a missing minor or patch is 0 (`2.0` equals `2.0.0`), and a value
+     that is not a version (`1.2.3.4`, `01.2.3`) never matches. `NOT_EQUALS` and `EXCLUDES` now mean *none* of the
+     values (1.x matched if the version was unequal to *any* of them, which was almost always true). `INCLUDES` and
+     `EXCLUDES` now take [node-semver ranges](https://github.com/npm/node-semver#ranges) (`^1.2`, `~1.2.3`,
+     `>=1.0.0 <2.0.0`, `1.x || >=3.0.0`), where 1.x treated them as `EQUALS` and `NOT_EQUALS`: note that `1.2` as a
+     range is `1.2.x`. `STARTS_WITH`, `ENDS_WITH` and `REGEX` never match a version.
+   - use **`BOOLEAN`** attributes. Only a Python boolean, or the string `"true"` or `"false"` in any case, is a
+     boolean. Anything else (`"yes"`, `"1"`, `" true"`) is not, where 1.x read it as false: it now never matches, not
+     even `NOT_EQUALS`. Pass Python booleans where you can.
+   - use **`NOT_EQUALS` or `EXCLUDES`** with a context attribute that has several values (a list). These now match
+     only if *none* of the user's values is excluded: `roles` of `["admin", "viewer"]` no longer matches
+     `roles EXCLUDES admin`. In 1.x they matched if any one value was not excluded. A value that doesn't convert to
+     the attribute's type (`"abc"` for a `NUMBER`, `"x.y"` for a `SEMANTIC_VERSION`, an IPv6 address for an
+     `IP_ADDRESS`) is now ignored, as if it hadn't been supplied, and an attribute with no values left never matches.
    - use **`DATE` or `DATETIME`** attributes. Values are now converted to UTC before being compared (a date-time
-     without an offset is local time), and if the context doesn't supply the attribute at all, today's date (or now)
-     is used.
+     without an offset, or a naive `datetime`, is UTC, never local time), only ISO-8601 strings are date-times, and if
+     the context doesn't supply the attribute at all, today's date (or now) is used.
    - use **`NUMBER`** attributes with values your application supplies as strings. Only a string that is exactly a
      decimal number (`"12"`, `"-0.5"`, `"+7"`) is a number: `"12abc"`, `"1e3"`, `" 3"`, `".5"` or `"Infinity"` is not,
-     and never matches - not even `NOT_EQUALS`. Pass Python numbers where you can.
+     and never matches - not even `NOT_EQUALS`. Pass Python numbers where you can. `INCLUDES`, `EXCLUDES`,
+     `STARTS_WITH`, `ENDS_WITH` and `REGEX` never match a number (1.x compared the number's text, so `10` included
+     `1`).
    - compare an attribute (other than a `DATE` or `DATETIME`) that the context doesn't supply. It now never matches,
      even if the strategy has no values for it.
 
@@ -83,18 +102,42 @@ specifications. Most applications need no code changes, but go through these ste
 7. **Caches in front of FeatureHub Edge.** For Server Evaluated keys the `x-featurehub` header (and so the
    `contextSha` query parameter) is now written as the other SDKs write it, and every request carries
    `sdk_version=2`. If a proxy or CDN caches Edge polling responses by URL, expect cache misses once after upgrading.
-   Event streams must not be cached at all: a stream that ends within 10 seconds of opening is treated as a failure.
+   Event streams must not be cached at all: a stream that ends within 10 seconds of its request is treated as a
+   failure.
 
 8. **Custom repositories and matchers.** `InternalFeatureRepository` has new methods (`readiness`,
    `mark_environment_stale`, `connection_failed`, `environment_stale` and the listener methods), all with default
-   implementations, so existing subclasses keep working. A custom `StrategyMatcher` that overrides `match()` keeps
+   implementations, so existing subclasses keep working. `find_interceptor` now also takes `locked`; an override without
+   it keeps working, but is not told whether the feature is locked. A custom `StrategyMatcher` that overrides `match()` keeps
    working; it is now given context values as they were supplied (not always strings).
 
 9. **`node-semver` is no longer installed** with the SDK. If your own code imports `nodesemver`, add it to your own
    dependencies.
 
+10. **Value interceptors only change features that exist.** An interceptor (such as the `EnvironmentInterceptor`) no
+    longer gives a value for a key the repository has no feature for, or for a getter of another type (`get_flag` on a
+    `STRING` feature): both are `None`. Its value is converted to the feature's type, and a value that can't be (a
+    `NUMBER` feature intercepted with `"many"`) is `None` rather than an exception. Interceptors now also override
+    **locked** features, as in the other SDKs; to leave locked features alone, register it with
+    `repository.register_interceptor(interceptor, allow_lock_override=False)`.
+
+11. **Streaming takes a single API key.** With several Client Evaluated keys a stream only ever used the first, and
+    ignored the others. That now raises a `ValueError`: poll instead (`use_polling_edge_service()`), as one poll fetches
+    the features of every key.
+
+12. **Streaming waits longer after a server error.** After a `5xx` (or another status that is retried) the reconnection
+    delay starts at 10 seconds instead of 1, so a failing FeatureHub isn't hammered. Change it with
+    `FEATUREHUB_SSE_STATUS_RETRY_DELAY`.
+
+13. **Custom edge services.** `EdgeService.context_change()` now also takes the context's attributes
+    (`context_change(header, attributes=None)`), and edge services have a `context_header` property, which every context
+    of a config compares itself with. A subclass that overrides `context_change(self, header)` needs the new parameter.
+
 New in 2.0 and optional to adopt: extra headers for every request to FeatureHub
-(`FeatureHubConfig(..., headers={...})`), readiness and failure listeners, passive polling
+(`FeatureHubConfig(..., headers={...})`), readiness and failure listeners, waiting for features in `init()`
+(`init(wait_for_ready=...)`), feature snapshots for your own server's clients, feature stores (Redis, local YAML),
+getting features from Redis alone (`FeatureHubConfig.read_only()`), a
+feature updater for tests, passive polling
 (`FEATUREHUB_CONNECT_TYPE=passive` or `use_polling_edge_service(interval, passive=True)`), configuration from
 `FEATUREHUB_EDGE_URL`, `FEATUREHUB_CLIENT_API_KEY` and `FEATUREHUB_SERVER_API_KEY`, and a configurable streaming backoff
 (`FEATUREHUB_SSE_BACKOFF_MULTIPLIER`). See [CHANGELOG.md](CHANGELOG.md) for everything that changed.
@@ -113,6 +156,11 @@ There are 2 ways to request for feature updates via this SDK:
 
     In this mode you can set an interval of 0 (poll just once) or anything from 5 seconds upwards between polling. This is more useful for when you have short term single threaded
     processes like command line tools. Batch tools that iterate over data sets and wish to control when updates happen can also benefit from this method.
+
+- **Your own server's feature snapshots**
+
+    Your server, connected to FeatureHub, can re-serve its features to its own clients, which poll it instead of
+    FeatureHub. See [Feature snapshots](#feature-snapshots-serving-features-from-your-own-server).
 
 ## Example
 
@@ -134,7 +182,9 @@ There are two options - a Server Evaluated API Key and a Client Evaluated API Ke
 
 Client Side evaluation is intended for use in secure environments (such as microservices) and is intended for rapid client side evaluation, per request for example.
 
-Server Side evaluation is more suitable when you are using an _insecure client_. (e.g. command line tool). This also means you evaluate one user per client.
+Server Side evaluation is more suitable when you are using an _insecure client_. (e.g. command line tool). This also means you evaluate one user per client: a Server Evaluated key has **one context per `FeatureHubConfig`** (see
+[Server Evaluated API Keys: one context per config](#server-evaluated-api-keys-one-context-per-config)). A server
+handling requests for many users should use a Client Evaluated key.
 
 #### 2. Create FeatureHub config:
 
@@ -175,14 +225,16 @@ SDKs: `30s`, `500ms`, `1.5m`, `1h` (`ms`, `s`, `m` and `h` are understood). A va
 invalid, except `0`, and so are compound values such as `1m30s`. `FEATUREHUB_CONNECT_INTERVAL` must be `0` (fetch once)
 or at least `5s`.
 
-If the SSE connection fails, it reconnects after a delay that starts at 1 second and doubles on each consecutive
-failure up to 30 seconds. These can be changed with the environment variables `FEATUREHUB_SSE_INITIAL_RETRY_DELAY`
-and `FEATUREHUB_SSE_MAX_RETRY_DELAY` (at least 100ms) and `FEATUREHUB_SSE_BACKOFF_MULTIPLIER` (a number, at least 1).
+If the SSE connection fails, it reconnects after a delay that starts at 1 second (10 seconds after a server error, such
+as a `503`) and doubles on each consecutive failure up to 30 seconds. These can be changed with the environment
+variables `FEATUREHUB_SSE_INITIAL_RETRY_DELAY`, `FEATUREHUB_SSE_STATUS_RETRY_DELAY` and `FEATUREHUB_SSE_MAX_RETRY_DELAY`
+(at least 100ms) and `FEATUREHUB_SSE_BACKOFF_MULTIPLIER` (a number, at least 1). A stream takes a single API key: to
+get the features of several keys, poll.
 It reconnects if connecting takes longer than 12 seconds, or if no data arrives on an open stream for 6 minutes;
 these can be changed with `FEATUREHUB_SSE_CONNECT_TIMEOUT` and `FEATUREHUB_SSE_READ_TIMEOUT`. Keep the read timeout
 above 5 minutes: when nothing has changed, FeatureHub may hold a connection open, silent, for that long before it says
-goodbye, and the SDK reconnects without backing off. A stream that ends within 10 seconds of opening counts as a failed
-connection, as does one that ends without FeatureHub saying goodbye. If FeatureHub rejects the API key (any 4xx
+goodbye, and the SDK reconnects without backing off. A stream that ends within 10 seconds of its request counts as a
+failed connection, as does one that ends without FeatureHub saying goodbye. If FeatureHub rejects the API key (any 4xx
 response) it stops for good.
 
 If you need to send extra headers with every request to FeatureHub (for example for an API gateway or a proxy in front
@@ -203,8 +255,9 @@ config.use_polling_edge_service(30, passive=True)
 ```
 
 in this case it is configured for requesting an update every 30 seconds. The interval must be 0 (request once) or at
-least 5 seconds, otherwise a `ValueError` is raised. If FeatureHub responds with a `Cache-Control: max-age`, that
-replaces the interval (but never starts polling again if the interval is 0).
+least 5 seconds, otherwise a `ValueError` is raised. If the environment has a polling interval set in FeatureHub, it
+replaces yours while FeatureHub sends it (the smallest, with several API keys; never one below 5 seconds), and yours
+applies again once it doesn't. It never starts polling again if your interval is 0.
 
 Each polling request times out after 12 seconds, which can be changed with the environment variable
 `FEATUREHUB_POLLING_REQ_TIMEOUT`.
@@ -223,9 +276,24 @@ Check for FeatureHub Repository readiness:
 - `Readiness.NotReady`: no features have been received yet
 - `Readiness.Ready`: the features are current
 - `Readiness.Stale`: the features are still used, but may not be current - either a Server Evaluated context change is
-  being fetched, or FeatureHub has stopped sending updates for good. `config.repository().connection_failed` (the API
-  key was rejected) and `config.repository().environment_stale` (the environment is stale) say whether it has stopped
-- `Readiness.Failed`: the API key was rejected before any features were received
+  being fetched, or FeatureHub has stopped sending updates for good. `config.connection_failed` (the API key was
+  rejected) and `config.environment_stale` (the environment is stale) say whether it has stopped
+- `Readiness.Failed`: the API key was rejected before any features were received. This is final: if a feature store
+  supplies features later they are used, but `is_ready()` stays false
+
+`init()` waits for the first poll when polling, but returns as soon as a stream has been started. To wait until the
+features have arrived, give it the longest time to wait, in seconds (the first poll included). If they haven't arrived by then, or FeatureHub
+rejects the API key first, it closes the config and raises `FeatureHubNotReadyError` (whose `readiness` says which).
+Features that arrive just before FeatureHub stops sending updates (a stale environment) count as arrived:
+
+```python3
+from featurehub_sdk.featurehub_config import FeatureHubNotReadyError
+
+try:
+    asyncio.run(config.init(wait_for_ready=10))
+except FeatureHubNotReadyError as e:
+    print(f"no features: {e} ({e.readiness})")
+```
 
 You can also listen for these changes. Each register call returns a function that removes the listener. Listeners are
 called on the thread that delivered the change (usually the SDK's polling or streaming thread), so they should return
@@ -236,13 +304,20 @@ from featurehub_sdk.client_context import Readiness
 
 repo = config.repository()
 
-# called at once with the current readiness, then whenever it changes (and each time a new set of features arrives
-# while it is Ready)
+# called at once with the current readiness, then whenever it changes. a poll that brings the same features changes
+# nothing, so it isn't called for it
 remove = repo.register_readiness_listener(lambda readiness: print(f"features are {readiness.value}"))
 
-# each called once, when it happens (or at once, if it already has)
-repo.register_connection_failed_listener(lambda: print("FeatureHub rejected the API key"))
-repo.register_environment_stale_listener(lambda: print("the environment is stale, no more updates will arrive"))
+# each called once, when it happens (or at once, if it already has), after any readiness change it causes. these are
+# the only reliable signal that updates have stopped for good: during a context change readiness is already Stale
+config.register_connection_failed_listener(lambda: print("FeatureHub rejected the API key"))
+config.register_environment_stale_listener(lambda: print("the environment is stale, no more updates will arrive"))
+
+# called with a feature whenever its value or lock changes (or it arrives, or is removed)
+repo.register_feature_listener('new-checkout', lambda feature: print(f"new-checkout is now {feature.get_flag}"))
+
+# called with the keys of the features that changed, whenever features change after the first set
+repo.register_features_changed_listener(lambda keys: print(f"changed: {keys}"))
 
 remove()  # stop listening
 ```
@@ -294,4 +369,211 @@ async def async_name_arg(name):
             return "hello world"
 ```
 
+The examples above, which build a new context for each request, are for **Client Evaluated** keys: each context is
+evaluated locally, so any number of threads and users can have their own contexts at the same time.
+
+#### Server Evaluated API Keys: one context per config
+
+With a Server Evaluated key, FeatureHub evaluates the features for the context, and the SDK holds the features of
+**one context at a time for the whole `FeatureHubConfig`**. Every context created by `config.new_context()` shares
+that one repository and one connection to FeatureHub. Building a context with different attributes replaces the
+features for everyone: the SDK asks FeatureHub for the new context's features, and until they arrive the repository
+is `Readiness.Stale` and still holds the previous context's features. `build()` waits for them, but if the request
+fails it logs that and returns, still `Readiness.Stale`. Building a context with the same attributes again makes a new
+request; once the features have arrived it does nothing.
+
+So **do not** let several threads, tasks or users each build their own context and read features from it at the
+same time. A context built for `userkey=alice` can read features that were fetched for `userkey=bob`, because another
+request changed the context between the build and the read. Nothing raises an error: the values are just for the
+wrong user.
+
+If your code does change the context, serialise each change together with all the reads that depend on it, so that
+no other change can happen in between:
+
+```python3
+import asyncio
+
+context_lock = asyncio.Lock()  # one per FeatureHubConfig (use a threading.Lock for synchronous code)
+
+async def title_for(name):
+    async with context_lock:
+        ctx = await config.new_context().user_key(name).build()  # waits for this context's features
+        uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+    return "HELLO WORLD" if uppercase else "hello world"
+```
+
+Each change is a request to FeatureHub, so this works for a process that acts for one user, or that changes users
+rarely (a command line tool, a batch job going through users one by one). For a server acting for many users at once,
+use a Client Evaluated key, which needs no lock and makes no request per user.
+
 See more options to request feature states [here](https://github.com/featurehub-io/featurehub-python-sdk/blob/main/featurehub_sdk/client_context.py)
+
+## Feature snapshots: serving features from your own server
+
+Your own server, connected to FeatureHub, can re-serve the features it holds to its own clients (browsers, other
+services) as feature snapshots, so they don't connect to FeatureHub themselves. The format is shared with the other
+FeatureHub SDKs, so the clients can use any of them.
+
+The server must use a **Client Evaluated** API key, so it has every feature's rollout strategies and can evaluate them
+for each request. `FeatureSnapshotServer` refuses a config with a Server Evaluated key, or with a `features_url` and
+`send_context=True`, as every client would get the server's own context's values. It works with any web framework: give it the request's query string (or its parameters)
+and its `If-None-Match` header, and answer with the status, headers and body it returns. It answers `304` when the
+client's ETag is current, `400` for an invalid context and `503` until the server has features.
+
+```python3
+from flask import Flask, Response, request
+from featurehub_sdk.snapshot_server import FeatureSnapshotServer
+
+app = Flask(__name__)
+snapshots = FeatureSnapshotServer(config)  # config: a FeatureHubConfig with a Client Evaluated key, initialised
+
+@app.get("/features")
+def features():
+    answer = snapshots.handle(request.query_string, request.headers.get("If-None-Match"))
+    return Response(answer.body, status=answer.status, headers=answer.headers)
+```
+
+A request's query parameters are its context (`/features?userkey=user-123&country=nz&tags=a&tags=b`): every feature is
+evaluated for it, and the clients get no strategies. **A request with no query parameters** is evaluated as for an
+empty context by default. If your clients evaluate the strategies themselves (a snapshot client with
+`send_context=False`, the default, sends no context), create the server with
+`FeatureSnapshotServer(config, include_strategies_without_context=True)`: those requests then get the features as
+FeatureHub delivered them, strategies included. Without it, such clients get every feature's default value, whatever
+their own context. Serving strategies exposes every strategy and its values, so only do it for clients you trust.
+
+For browsers on another origin, pass `cors=True` and answer the `OPTIONS` preflight with `snapshots.options()`.
+
+The ETag is the snapshot's sha in quotes: it changes when the features change, and differs by context and between
+evaluated features and features with their strategies. It does not change as time passes, so a `DATE` or `DATETIME`
+attribute that the request doesn't supply (which is compared with the current time) can leave a client with an old
+value, getting `304`s, until the features next change. Don't rely on evaluated snapshots for strategies that must
+change at a moment in time.
+
+To build a snapshot yourself, `config.repository().feature_snapshot(context, include_strategies=False)` returns a
+`FeatureSnapshot` (`.features`, `.sha`, `.etag`, `.to_json()`), with the same rules.
+
+## Getting features from your own server
+
+A config with `features_url` (instead of `edge_url` and `api_keys`) polls a snapshot server rather than FeatureHub. It
+is only polled, never streamed, and needs an interval, in code or from `FEATUREHUB_CONNECT_INTERVAL`
+(`FEATUREHUB_CONNECT_TYPE=passive` polls passively):
+
+```python3
+config = FeatureHubConfig(features_url='https://my-app.example.com/features')
+config.use_polling_edge_service(30)
+asyncio.run(config.init())
+```
+
+By default the features come with their strategies, and each context is evaluated locally, so a context per request
+works as with a Client Evaluated key (this needs a server that serves strategies without a context, above). With
+`send_context=True` the context is sent as query parameters instead, and the server evaluates the features for it:
+there is then **one context per config**, as with a Server Evaluated key (see
+[one context per config](#server-evaluated-api-keys-one-context-per-config)). The client sends `If-None-Match`, so an
+unchanged set of features is a `304`. A `4xx` response other than `429` stops it for good; anything else is retried at
+the next poll.
+
+## Feature stores
+
+A feature store keeps a copy of the features outside the repository, or supplies features of its own, so that they are
+there before (or without) FeatureHub's. Add stores to the config before `init()`, which attaches them, in order, before
+it connects; `close()` closes them.
+
+### Redis
+
+`RedisFeatureStore` (install `featurehub-sdk[redis]`) shares one copy of an environment's features between processes:
+each starts with them, and gets the updates other processes write, even if its own connection to FeatureHub fails. Its
+keys (`featurehub_<environment id>` and `featurehub_<environment id>_sha`) and format are those of the other FeatureHub
+SDKs. Writes merge with what other processes wrote, keeping the newer version of each feature, and features deleted in
+FeatureHub are removed. It needs a Client Evaluated key, as features evaluated for one context are not shared, and only
+one: with several API keys it logs an error and isn't used. Redis Cluster is not supported.
+
+```python3
+import redis
+from featurehub_sdk.redis_store import RedisFeatureStore
+
+config.add_store(RedisFeatureStore(redis.Redis(host='localhost', port=6379)))
+asyncio.run(config.init())
+```
+
+It also takes a `url`, a key `prefix` (default `featurehub`), and how often to check for other processes' writes
+(`refresh_interval`, in seconds: more than 0, and 5 minutes by default).
+
+If Redis can't be reached, the store logs it and your application carries on with FeatureHub's features. If Redis loses
+the features (it is flushed, for example), the next update from FeatureHub writes them all again. Only FeatureHub's own
+features are written to Redis, not those of another store.
+
+The store has a thread of its own, which does not survive a fork: with a server that forks (Gunicorn or uWSGI with
+preloading), create the config and the store in each worker, after the fork.
+
+#### Read-only: features from Redis alone
+
+A process that can't, or shouldn't, connect to FeatureHub can get its features from Redis alone: a short-lived job, one
+of many workers, or one whose Redis credentials only allow reading. Choose it with `FeatureHubConfig.read_only()`:
+
+```python3
+config = FeatureHubConfig.read_only(RedisFeatureStore(url='redis://localhost:6379'), api_key=client_eval_key)
+asyncio.run(config.init(wait_for_ready=10))
+```
+
+**Another process has to keep Redis up to date**: at least one application, using any FeatureHub SDK, with a connection
+to FeatureHub and a Redis store that is not read-only, for the same environment, Redis and `prefix`.
+
+- The API key must be a Client Evaluated one with an environment id in it, and only names the environment. Without `api_key` it comes from
+  `FEATUREHUB_CLIENT_API_KEY`. `FEATUREHUB_EDGE_URL` and the other environment variables are ignored.
+- Redis is read by `init()`, and then every 5 seconds; give the store a `refresh_interval` (in seconds) to change that.
+- Nothing is ever written to Redis. The Redis user only needs `GET` and `MGET`.
+- If Redis fails, or loses the features, the features the process has are kept, and it goes on looking.
+- If there are no features when `wait_for_ready` runs out, `init()` raises `FeatureHubNotReadyError`, but the config is
+  not closed: it becomes ready once there are features in Redis. Call `close()` if you don't want it to.
+- There is no feature updater, as there is no connection to FeatureHub.
+
+### Local YAML, for development
+
+`LocalYamlFeatureStore` and `LocalYamlValueInterceptor` (install `featurehub-sdk[yaml]`) give features their values
+from a YAML file: the file named, else `FEATUREHUB_LOCAL_YAML`, else `featurehub-features.yaml` in the current
+directory.
+
+```yaml
+flagValues:
+  new-checkout: true
+  greeting: hello
+  max-items: 42
+  settings: {colour: blue}
+```
+
+The store creates a feature for every entry, so they all exist; the interceptor supplies the values (converted to each
+feature's type) and, with `watch_for_changes=True`, picks up edits to the file. When FeatureHub's features arrive they
+replace the store's (flags only in the file are removed), and the interceptor keeps overriding the flags in both.
+
+```python3
+from featurehub_sdk.yaml_store import LocalYamlFeatureStore, LocalYamlValueInterceptor
+
+config.repository().register_interceptor(LocalYamlValueInterceptor(watch_for_changes=True))
+config.add_store(LocalYamlFeatureStore())
+```
+
+An interceptor never creates a feature: on its own, it only overrides features that FeatureHub (or a store) supplies.
+
+## Changing features, for tests
+
+A `FeatureUpdater` changes a feature's value or lock in an environment through FeatureHub Edge, with the environment's
+API key, whose service account needs the permission for it (`CHANGE_VALUE`, `LOCK` or `UNLOCK`). It is for tests and
+test tools: FeatureHub makes the change, and it reaches every client later through their usual polling or streaming.
+
+```python3
+updater = config.feature_updater()  # or FeatureUpdater(edge_url, api_key)
+
+result = updater.update('new-checkout', True)          # set a value
+updater.update('settings', {'colour': 'green'})        # a JSON feature's value, sent as its JSON text
+updater.update('new-checkout', lock=True)              # lock it
+updater.update('greeting', 'hi', lock=False)           # unlock and change it in one update
+updater.update('greeting', update_value=True)          # clear the value (not possible for a flag)
+
+if not result.success:
+    print(result.outcome, result.status, result.retry_after)
+```
+
+It never raises for an HTTP status or a network error: `result.outcome` says what happened (`APPLIED`, `UNCHANGED`,
+`INVALID`, `FORBIDDEN`, `NOT_FOUND`, `NOT_POSSIBLE`, `UNAVAILABLE` or `FAILED`). It never retries either, so a test that
+needs a change to have been made should watch for it through a client, and repeat it if it doesn't arrive (FeatureHub
+can lose an update that races another). `update_async()` does the same without blocking the event loop.

@@ -5,12 +5,18 @@ import os
 import logging
 from urllib.parse import urlsplit, urlunsplit
 
+import asyncio
+import time
+
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
-    InternalFeatureRepository
+    InternalFeatureRepository, Readiness
 from featurehub_sdk.edge_service import EdgeService, parse_duration
+from featurehub_sdk.feature_store import FeatureStore, FeatureStoreTarget, environment_id_of
+from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from typing import Dict, List, Callable, Optional
 from featurehub_sdk.polling_edge_service import PollingEdgeService, validate_poll_interval
+from featurehub_sdk.snapshot_request import SnapshotRequest
 from featurehub_sdk.streaming_edge_service import StreamingEdgeClient
 
 log = logging.getLogger('featurehub_sdk')
@@ -87,6 +93,21 @@ def _no_interval_error(what: str) -> ValueError:
     return ValueError(message)
 
 
+class FeatureHubNotReadyError(Exception):
+    """init(wait_for_ready=...) did not get features in time (readiness NotReady), or the connection was rejected
+    before any arrived (readiness Failed)"""
+
+    def __init__(self, message: str, readiness: Readiness):
+        super().__init__(message)
+        self.readiness = readiness
+
+
+# a read-only config has no connection: its features come from its store (feature-store.yaml read_only)
+class _NoEdgeService(EdgeService):
+    def client_evaluated(self):
+        return True
+
+
 class FeatureHubConfig:
     _api_keys: List[str]
     _edge_url: str
@@ -99,14 +120,30 @@ class FeatureHubConfig:
     # headers are extra headers the built-in edge services send with every request to FeatureHub (e.g. for an API
     # gateway or a proxy in front of it). the SDK's own headers win over any of the same name.
     # edge_url defaults to FEATUREHUB_EDGE_URL, and api_keys to FEATUREHUB_CLIENT_API_KEY or else
-    # FEATUREHUB_SERVER_API_KEY: what is given here always wins
+    # FEATUREHUB_SERVER_API_KEY: what is given here always wins.
+    # features_url, instead of edge_url and api_keys, gets the features from your own server's feature snapshots
+    # (feature-snapshot-protocol.yaml) rather than FeatureHub. it is polled (use_polling_edge_service(), or
+    # FEATUREHUB_CONNECT_TYPE and FEATUREHUB_CONNECT_INTERVAL), never streamed. with send_context it sends each context
+    # as query parameters, and the server evaluates the features for it (one context per config, as with a server
+    # evaluated key); without it (the default) the features come with their strategies and are evaluated locally
     def __init__(self, edge_url: Optional[str] = None, api_keys: Optional[List[str]] = None,
                  repository: typing.Optional[InternalFeatureRepository] = None,
                  edge_provider: typing.Optional[Callable[[InternalFeatureRepository, List[str], str], EdgeService]] = None,
-                 headers: Optional[Dict[str, str]] = None):
-        self._edge_service = None
-        self._headers = dict(headers) if headers else {}
-        self._repository = repository if repository is not None else FeatureHubRepository()
+                 headers: Optional[Dict[str, str]] = None,
+                 features_url: Optional[str] = None,
+                 send_context: bool = False):
+        self._setup(repository, headers)
+        self._features_url = features_url or None
+        if self._features_url:
+            if edge_url or api_keys:
+                raise TypeError('features_url gets the features from your own server: give it without edge_url and '
+                                'api_keys')
+            self._edge_url = self._features_url
+            self._api_keys = []
+            self._client_eval = not send_context
+            self._edge_service_provider = edge_provider if edge_provider else self._create_default_provider
+            return
+
         if not edge_url:
             edge_url = _env(EDGE_URL_ENV)
         if not api_keys:
@@ -134,6 +171,50 @@ class FeatureHubConfig:
         self._edge_service_provider = edge_provider if edge_provider else self._create_default_provider
         self._edge_service = None
 
+    def _setup(self, repository: Optional[InternalFeatureRepository], headers: Optional[Dict[str, str]] = None):
+        self._edge_service = None
+        self._headers = dict(headers) if headers else {}
+        self._repository = repository if repository is not None else FeatureHubRepository()
+        self._stores: List[FeatureStore] = []
+        self._attached_stores: List[FeatureStore] = []
+        # the store that supplies a read-only config's features, else None
+        self._read_only_store: Optional[FeatureStore] = None
+
+    # a config whose features only come from a store that processes share (RedisFeatureStore): it never connects to
+    # FeatureHub and never writes to the store, which it reads when init() is called and then every refresh_interval
+    # (the store's, 5 seconds unless given). another process, with a FeatureHub connection and the same store, has to
+    # keep it up to date. api_key is the environment's client evaluated key, or FEATUREHUB_CLIENT_API_KEY: it only names
+    # the environment. the other environment variables, FEATUREHUB_EDGE_URL included, are not used
+    @classmethod
+    def read_only(cls, store: FeatureStore, api_key: Optional[str] = None,
+                  repository: Optional[InternalFeatureRepository] = None) -> FeatureHubConfig:
+        if not isinstance(store, FeatureStore):
+            raise TypeError('a read-only config needs a store that processes share, such as RedisFeatureStore')
+        store.check_read_only()
+        api_key = api_key or _env(CLIENT_API_KEY_ENV)
+        if not api_key:
+            raise TypeError(f'a read-only config needs api_key, or {CLIENT_API_KEY_ENV}, to name the environment')
+        if '*' not in api_key:
+            raise ValueError("a read-only config needs a client evaluated API key (containing '*'): features evaluated "
+                             "for one context can't be shared")
+        if not environment_id_of(api_key):
+            raise ValueError("a read-only config needs an API key with an environment id (environment/key, or "
+                             "portfolio/environment/key): nothing writes to the store without one")
+        config = cls.__new__(cls)
+        config._setup(repository)
+        config._read_only_store = store
+        config._features_url = None
+        config._edge_url = ''
+        config._api_keys = [api_key]
+        config._client_eval = True
+        config._edge_service_provider = lambda repository, api_keys, edge_url: _NoEdgeService()
+        return config
+
+    # whether this config only reads its features from a shared store (see read_only())
+    @property
+    def is_read_only(self) -> bool:
+        return self._read_only_store is not None
+
     def client_evaluated(self) -> bool:
         return self._client_eval  # is this correct?
 
@@ -149,15 +230,137 @@ class FeatureHubConfig:
 
         return self._repository
 
-    async def init(self) -> FeatureHubConfig:
+    # the connection updating the repository has permanently failed (e.g. FeatureHub rejected the API key)
+    @property
+    def connection_failed(self) -> bool:
+        return self._repository.connection_failed
+
+    # FeatureHub says the environment is stale: no more updates will arrive
+    @property
+    def environment_stale(self) -> bool:
+        return self._repository.environment_stale
+
+    # listener() is called once, when the connection permanently fails; at once if it already has. these two events
+    # are the only reliable signal that the source has stopped for good (readiness may already be Stale, during a
+    # context change, so no readiness change follows). returns a function that removes the listener
+    def register_connection_failed_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        return self._repository.register_connection_failed_listener(listener)
+
+    # listener() is called once, when the environment goes stale; at once if it already has
+    def register_environment_stale_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        return self._repository.register_environment_stale_listener(listener)
+
+    # the URL of your own server's feature snapshots, if the features come from there rather than FeatureHub
+    def get_features_url(self) -> Optional[str]:
+        return self._features_url
+
+    # adds a feature store (featurehub_sdk.redis_store, featurehub_sdk.yaml_store). stores are attached, in the order
+    # added, by init(), before the connection starts, so the features they hold are available at once. close()
+    # closes them
+    def add_store(self, store: FeatureStore) -> FeatureHubConfig:
+        self._stores.append(store)
+        return self
+
+    # the stores in the order they are attached. a read-only config's own is last, as the full set of any other would
+    # remove its features
+    def _ordered_stores(self) -> List[FeatureStore]:
+        if self._read_only_store is None:
+            return list(self._stores)
+        return [s for s in self._stores if s is not self._read_only_store] + [self._read_only_store]
+
+    def _store_target(self) -> FeatureStoreTarget:
+        if self.is_read_only:
+            return FeatureStoreTarget(self._repository, api_key=self._api_keys[0], read_only=True)
+        if self._features_url:
+            return FeatureStoreTarget(self._repository, features_url=self._features_url)
+        return FeatureStoreTarget(self._repository, host=self._edge_url, api_key=self._api_keys[0],
+                                  several_api_keys=len(self._api_keys) > 1)
+
+    # a FeatureUpdater, to change features in this environment through FeatureHub Edge (for tests and test tools),
+    # using the first API key and the extra headers
+    def feature_updater(self) -> FeatureUpdater:
+        if self.is_read_only:
+            raise ValueError("a read-only config has no connection to FeatureHub, so it can't update features")
+        if self._features_url:
+            raise ValueError("features come from your own server (features_url): there is no FeatureHub to update")
+        return FeatureUpdater(self._edge_url, self._api_keys[0], self._headers)
+
+    # attaches the stores, then starts getting features. with polling it waits for the first request; streaming
+    # returns once the stream has been started. with wait_for_ready (seconds) it then waits until features have
+    # arrived, for up to that long, and raises FeatureHubNotReadyError (after closing the config) if they haven't, or
+    # if FeatureHub rejected the API key first. features that came just before the connection stopped for good (a 236,
+    # or a rejection after them) count as arrived; a context change still in progress does not.
+    # a read-only config is not closed when it isn't ready in time: it keeps looking in its store, so it becomes ready
+    # when there are features there
+    async def init(self, wait_for_ready: Optional[float] = None) -> FeatureHubConfig:
         log.info("Init request made")
         # ensure the repository exists
         self.repository()
 
-        # ensure the edge service provider exists
-        await self.get_or_create_edge_service().poll()
+        target = self._store_target()
+        for store in self._ordered_stores():
+            if any(store is s for s in self._attached_stores):  # init() was called before
+                continue
+            try:
+                await store.attach(target)
+                self._attached_stores.append(store)
+            except Exception:
+                log.exception("failed to attach feature store %s, carrying on without it", type(store).__name__)
+
+        # the time includes starting: a server that accepts the first request and never answers can't hold it up
+        started = time.monotonic()
+
+        def remaining() -> Optional[float]:
+            return None if wait_for_ready is None else max(started + wait_for_ready - time.monotonic(), 0)
+
+        try:
+            await self._start(remaining())
+        except Exception:
+            self._close_stores()
+            raise
+
+        if wait_for_ready is not None:
+            readiness = await asyncio.to_thread(self._wait_for_ready, remaining())
+            stopped = self._repository.connection_failed or self._repository.environment_stale
+            if readiness != Readiness.Ready and not (readiness == Readiness.Stale and stopped):
+                if not self.is_read_only:
+                    self.close()
+                if readiness == Readiness.Failed:
+                    raise FeatureHubNotReadyError("FeatureHub rejected the connection before any features arrived",
+                                                  readiness)
+                raise FeatureHubNotReadyError(
+                    f"no features were found in the store within {wait_for_ready}s, still looking" if self.is_read_only
+                    else f"FeatureHub did not become ready within {wait_for_ready}s", readiness)
 
         return self
+
+    # starts getting features, giving up waiting (but not the request) after `timeout` seconds
+    async def _start(self, timeout: Optional[float]):
+        edge = self.get_or_create_edge_service()
+        try:
+            async with asyncio.timeout(timeout) as limit:
+                await edge.poll()
+        except TimeoutError:
+            if not limit.expired():  # the edge service's own
+                raise
+
+    def _wait_for_ready(self, timeout: float) -> Readiness:
+        wait = getattr(self._repository, 'wait_for_ready', None)
+        if wait is not None:
+            deadline = time.monotonic() + timeout
+            readiness = wait(timeout)
+            # Stale only because a context change is in progress: wait for its features too, until the deadline
+            while readiness == Readiness.Stale and not (self._repository.connection_failed or
+                                                        self._repository.environment_stale) \
+                    and time.monotonic() < deadline:
+                time.sleep(0.05)
+                readiness = self._repository.readiness
+            return readiness
+        # a repository of your own: check it until it is ready, or the time is up
+        deadline = time.monotonic() + timeout
+        while not self._repository.is_ready() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return self._repository.readiness
 
     # uses the defined provider to make us an edge instance
     def _create_edge_service(self) -> EdgeService:
@@ -183,6 +386,10 @@ class FeatureHubConfig:
         if edge_provider is None:
             return self._edge_service_provider
 
+        if self.is_read_only:
+            log.warning("a read-only config makes no connection: the edge service provider is ignored")
+            return self._edge_service_provider
+
         self._edge_service_provider = edge_provider
 
         # they have changed the provider, so make sure its closed and
@@ -202,6 +409,8 @@ class FeatureHubConfig:
     #   context over streaming, so it must poll, chosen with use_polling_edge_service() or the variables above
     def _create_default_provider(self, repository: InternalFeatureRepository, api_keys: List[str],
                                  edge_url: str) -> EdgeService:
+        if self._features_url:
+            return self._default_snapshot_provider(repository)
         connect_type = _env_connect_type()
         if connect_type is None and _env(CONNECT_INTERVAL_ENV) is not None:
             connect_type = 'active'
@@ -210,8 +419,7 @@ class FeatureHubConfig:
             interval = _env_connect_interval()
             if interval is None:
                 raise _no_interval_error(f"{CONNECT_TYPE_ENV}={connect_type}")
-            return PollingEdgeService(edge_url, api_keys, repository, interval, self._headers,
-                                      passive=connect_type == 'passive')
+            return self._polling_service(repository, api_keys, edge_url, interval, connect_type == 'passive')
 
         if connect_type == 'streaming' and _env(CONNECT_INTERVAL_ENV) is not None:
             log.warning("%s is not used when streaming (%s=streaming)", CONNECT_INTERVAL_ENV, CONNECT_TYPE_ENV)
@@ -225,11 +433,35 @@ class FeatureHubConfig:
         raise ValueError("a server evaluated API key must poll: call use_polling_edge_service(), or set "
                          f"{CONNECT_TYPE_ENV} (active or passive) and {CONNECT_INTERVAL_ENV}")
 
+    # your own server is only polled: FEATUREHUB_CONNECT_TYPE chooses active (the default) or passive, at the interval
+    # from FEATUREHUB_CONNECT_INTERVAL, which must be set as there is no default
+    def _default_snapshot_provider(self, repository: InternalFeatureRepository) -> EdgeService:
+        connect_type = _env_connect_type()
+        if connect_type == 'streaming':
+            raise ValueError(f"{CONNECT_TYPE_ENV}=streaming: features from your own server (features_url) are polled, "
+                             "never streamed")
+        interval = _env_connect_interval()
+        if interval is None:
+            raise _no_interval_error("features_url")
+        return self._polling_service(repository, [], self._features_url, interval, connect_type == 'passive')
+
+    # polling FeatureHub, or your own server's snapshots with features_url
+    def _polling_service(self, repository: InternalFeatureRepository, api_keys: List[str], edge_url: str,
+                         interval: float, passive: bool) -> PollingEdgeService:
+        request = SnapshotRequest(self._features_url, repository, self._headers, send_context=not self._client_eval) \
+            if self._features_url else None
+        return PollingEdgeService(edge_url, api_keys, repository, interval, self._headers, passive=passive,
+                                  request=request)
+
     # interval is in seconds: 0 polls once, otherwise it must be at least 5. if it isn't given it comes from
     # FEATUREHUB_CONNECT_INTERVAL (or the deprecated FEATUREHUB_POLL_INTERVAL, if neither FEATUREHUB_CONNECT_TYPE nor
     # FEATUREHUB_CONNECT_INTERVAL is set); with none of them it is an error, as there is no default interval.
     # passive polls only when features are read and are older than the interval, rather than on a timer
     def use_polling_edge_service(self, interval: Optional[float] = None, passive: bool = False):
+        if self.is_read_only:
+            log.warning("a read-only config makes no connection: polling is ignored. its store's refresh_interval is "
+                        "how often it looks for changes")
+            return
         if interval is None:
             interval = _env_connect_interval()
         if interval is None:
@@ -237,10 +469,8 @@ class FeatureHubConfig:
         if interval is None:
             raise _no_interval_error("use_polling_edge_service()")
         validate_poll_interval(interval)
-        headers = self._headers
-        self.edge_service_provider(lambda repository, api_keys,
-                                          edge_url: PollingEdgeService(edge_url, api_keys, repository, interval,
-                                                                       headers, passive=passive))
+        self.edge_service_provider(lambda repository, api_keys, edge_url:
+                                   self._polling_service(repository, api_keys, edge_url, interval, passive))
 
     def new_context(self) -> ClientContext:
         repository = self.repository()
@@ -250,7 +480,16 @@ class FeatureHubConfig:
             if self._client_eval else \
             ServerEvalFeatureContext(repository, edge_service)
 
+    def _close_stores(self):
+        self._attached_stores = []
+        for store in self._ordered_stores():
+            try:
+                store.close()
+            except Exception:
+                log.exception("failed to close feature store %s", type(store).__name__)
+
     def close(self):
         if self._edge_service is not None:
             self._edge_service.close()
             self._edge_service = None
+        self._close_stores()

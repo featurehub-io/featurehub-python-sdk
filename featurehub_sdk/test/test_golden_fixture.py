@@ -3,7 +3,6 @@
 # here MUST stay identical to that copy: update it from there when the fixture is regenerated.
 import json
 import os
-import re
 import time
 import unittest
 from pathlib import Path
@@ -17,28 +16,6 @@ FIXTURE = json.loads((Path(__file__).parent / 'fixtures' / 'typescript_golden.js
 
 # a TypeScript bug the specification says implementations MUST NOT reproduce (golden_fixture.known_typescript_bugs)
 KNOWN_TYPESCRIPT_BUGS = {'empty strategy first'}
-
-_VERSION_PART = re.compile(r'\d+')
-
-
-# semantic versions compare each part as a decimal number here, not with JavaScript's Number() (which reads "" as 0 and
-# accepts " 1" or "0x1f"), so the fixture's cases that depend on it are skipped until the specification stops
-# relying on it
-def depends_on_javascript_number_parsing(case) -> bool:
-    if case['type'] == 'SEMANTIC_VERSION':
-        for v in [case['supplied'], *case['values']]:
-            parts = str(v).split('.')[:3]
-            if any(not _VERSION_PART.fullmatch(p) and _javascript_number(p) for p in parts):
-                return True
-    return False
-
-
-# whether JavaScript's Number(part) is a number (not NaN) for a part that isn't plain digits
-def _javascript_number(part: str) -> bool:
-    s = part.strip()
-    return s == '' or bool(re.fullmatch(r'[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+'
-                                        r'|[+-]?Infinity', s))
-
 
 def _context(attributes) -> ClientContext:
     ctx = ClientContext(None)
@@ -82,20 +59,19 @@ class GoldenFixtureTest(unittest.TestCase):
         checked = 0
         combinations = set()
         for case in FIXTURE['matchers']:
-            if depends_on_javascript_number_parsing(case):
-                continue
             checked += 1
             combinations.add((case['type'], case['conditional']))
             attr = RolloutStrategyAttribute({'conditional': case['conditional'], 'type': case['type'],
                                              'values': case['values'], 'fieldName': 'f'})
+            # `result` is the one to check: `typescript` records TypeScript's own, which MUST NOT be reproduced.
             # "throw" means TypeScript threw (an invalid pattern, address or block): it MUST NOT match
             expected = False if case['result'] == 'throw' else case['result']
             got = registry.find_matcher(attr).match(case['supplied'], attr)
             if got != expected:
                 failures.append({**case, 'got': got})
         self._assert_no_failures(failures, checked)
-        # skipping the cases relying on JavaScript's Number() still checks every field type with every conditional
-        self.assertEqual(len(combinations), 77)
+        self.assertEqual(checked, 9493)
+        self.assertEqual(len(combinations), 77)  # every field type with every conditional
 
     def test_apply(self):
         apply = ApplyFeature()
@@ -107,10 +83,14 @@ class GoldenFixtureTest(unittest.TestCase):
             checked += 1
             result = apply.apply([RolloutStrategy(s) for s in case['strategies']], 'key', case['featureValueId'],
                                  _context(case['context']))
-            got = (result.matched, result.value if result.matched else None)
-            if got != (case['matched'], case['value'] if case['matched'] else None):
+            # matched / value / strategyId; a scenario's `typescript` is only a record, never reproduced
+            got = (result.matched, result.value if result.matched else None,
+                   result.strategy_id if result.matched else None)
+            if got != (case['matched'], case['value'] if case['matched'] else None,
+                       case['strategyId'] if case['matched'] else None):
                 failures.append({**case, 'got': got})
         self._assert_no_failures(failures, checked)
+        self.assertEqual(checked, 465 - 3)  # less the empty strategy first scenarios
 
     def test_known_typescript_bug_is_not_reproduced(self):
         # the empty strategy is skipped, so the 100% strategy after it matches anyone with a percentage key

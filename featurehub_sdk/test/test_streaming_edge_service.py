@@ -330,7 +330,8 @@ class StreamingProtocolTest(TestCase):
         with patch.dict(os.environ, {}, clear=True):
             thread = _StreamingThread("http://localhost/", ["key"], repo)
         delays = _run_until_waits(thread, [_status_response(503), _status_response(101), _status_response(302)], 3)
-        self.assertEqual(delays, [1.0, 2.0, 4.0])
+        # a retried status waits longer than a network error, growing up to the maximum
+        self.assertEqual(delays, [10.0, 20.0, 30.0])
         self.assertFalse(thread.failed)
         self.assertEqual(repo.notify.call_args_list, [unittest_call("bye", None)] * 3)
 
@@ -460,7 +461,7 @@ class StreamingLastEventIdTest(TestCase):
                 raise urllib3.exceptions.ProtocolError("connection reset")
             sse.return_value.events.side_effect = events
             delays = _run_until_waits(thread, [_status_response(503), failing, _status_response(503)], 3)
-        self.assertEqual(delays, [1.0, 1.0, 2.0])
+        self.assertEqual(delays, [10.0, 1.0, 20.0])
 
 
 # featurehub-protocol.yaml featurehub_edge.streaming.last_event_id.short_connections

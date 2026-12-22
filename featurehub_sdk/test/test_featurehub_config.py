@@ -93,10 +93,18 @@ class FeatureHubConfigTest(unittest.TestCase):
         self.assertEqual(cfg.get_or_create_edge_service(), self.mock_edge)
 
     def test_config_edge_service(self):
-        cfg = FeatureHubConfig("http://localhost/", ['abc*123', '123*abc', 'xyz*abc'],
-                               self.mock_repo)
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = FeatureHubConfig("http://localhost/", ['abc*123'], self.mock_repo)
+            self.assertTrue(isinstance(cfg.get_or_create_edge_service(), EdgeService))
 
-        self.assertTrue(isinstance(cfg.get_or_create_edge_service(), EdgeService))
+    def test_several_keys_cannot_stream(self):
+        # a stream is for a single key: the others would be silently ignored
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = FeatureHubConfig("http://localhost/", ['abc*123', '123*abc', 'xyz*abc'], self.mock_repo)
+            with self.assertRaises(ValueError):
+                cfg.get_or_create_edge_service()
+            cfg.use_polling_edge_service(30)
+            self.assertIsInstance(cfg.get_or_create_edge_service(), PollingEdgeService)
 
     def test_config_closes_previous_edge_service(self):
         edge = MagicMock()

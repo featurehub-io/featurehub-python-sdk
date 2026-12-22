@@ -142,7 +142,7 @@ class StrategyMatcherTest(TestCase):
         self.equals(RolloutStrategyAttributeConditional.Equals, [4, 7], '5', False)
         self.equals(RolloutStrategyAttributeConditional.Includes, [4, 7], '5', False)
         self.equals(RolloutStrategyAttributeConditional.NotEquals, [23, 100923], '5', True)
-        self.equals(RolloutStrategyAttributeConditional.Excludes, [23, 100923], '5', True)
+        self.equals(RolloutStrategyAttributeConditional.Excludes, [23, 100923], '5', False)  # never matches a NUMBER
         self.equals(RolloutStrategyAttributeConditional.NotEquals, [5], '5', False)
         self.equals(RolloutStrategyAttributeConditional.Greater, [2, 4], '5', True)
         self.equals(RolloutStrategyAttributeConditional.GreaterEquals, [2, 5], '5', True)
@@ -214,7 +214,7 @@ class StrategyMatcherSpecTest(TestCase):
         self.assertTrue(self.match('BOOLEAN', 'EQUALS', [True], True))
         self.assertTrue(self.match('BOOLEAN', 'EQUALS', ['true'], True))
         self.assertTrue(self.match('NUMBER', 'GREATER', [18], 24))
-        self.assertTrue(self.match('NUMBER', 'STARTS_WITH', [1], 100.0))
+        self.assertFalse(self.match('NUMBER', 'STARTS_WITH', [1], 100.0))  # never matches a NUMBER
         self.assertTrue(self.match('STRING', 'EQUALS', ['true'], True))
 
     def test_native_datetimes_are_converted_to_utc(self):

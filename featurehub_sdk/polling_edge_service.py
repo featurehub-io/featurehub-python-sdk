@@ -4,22 +4,23 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+from featurehub_sdk import edge_service
 from featurehub_sdk.edge_service import EdgeService
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.polling_request import FetchOutcome, PollingRequest
 
 log = logging.getLogger('featurehub_sdk')
 
-# no polling interval other than 0 (poll once) may be shorter than this, so no configuration polls the server too often.
-# a Cache-Control max-age below it is raised to it. only the SDK's own tests change it
-_MIN_POLLING_INTERVAL = 5
-
-
+# no polling interval other than 0 (poll once) may be shorter than edge_service.MIN_POLLING_INTERVAL, so no
+# configuration polls the server too often (except in test mode)
 def validate_poll_interval(interval) -> None:
     if isinstance(interval, bool) or not isinstance(interval, (int, float)):
         raise ValueError(f"polling interval must be a number of seconds, not {interval!r}")
     if interval < 0:
         raise ValueError(f"polling interval must not be negative ({interval})")
+    if edge_service.test_polling():
+        return
+    _MIN_POLLING_INTERVAL = edge_service.MIN_POLLING_INTERVAL
     if 0 < interval < _MIN_POLLING_INTERVAL:
         raise ValueError(f"polling interval must be 0 (poll once) or at least {_MIN_POLLING_INTERVAL} seconds "
                          f"({interval})")
@@ -59,14 +60,19 @@ class PollingEdgeService(EdgeService):
                  repository: FeatureHubRepository,
                  interval: int,
                  headers: Optional[Dict[str, str]] = None,
-                 passive: bool = False):
+                 passive: bool = False,
+                 request=None):
         validate_poll_interval(interval)
         self._interval = interval
+        # the interval the application chose; FeatureHub's pollInterval replaces _interval while it sends one
+        self._configured_interval = interval
         self._passive = passive
         # when the last fetch finished (successful or not), so passive polling knows how old the features are
         self._last_fetch = None
         self._repository = repository
-        self._request = PollingRequest(edge_url, api_keys, repository, headers)
+        # what each fetch is: FeatureHub's polling API by default, or another source with the same interface (the
+        # snapshot client, SnapshotRequest)
+        self._request = request if request is not None else PollingRequest(edge_url, api_keys, repository, headers)
         self._cancel = False
         self._stopped = False
         self._invalid_key = False
@@ -78,7 +84,11 @@ class PollingEdgeService(EdgeService):
         self._wakeup = threading.Event()
         self._requested = 0
         self._completed = 0
-        self._client_eval = '*' in api_keys[0]
+        # the first request made for the current context, and the last one that succeeded: the features held are that
+        # context's once a request at least as late as its first has succeeded
+        self._context_request = 1
+        self._succeeded = 0
+        self._client_eval = bool(api_keys) and '*' in api_keys[0]
         # poll() (or a context change) has started polling, so update_interval() may start it again
         self._started = False
         # closed, but fetching once for a context change: once that is done it is closed again
@@ -90,6 +100,7 @@ class PollingEdgeService(EdgeService):
         validate_poll_interval(interval)
         with self._cond:
             self._interval = interval
+            self._configured_interval = interval
             # polling stopped by a rejected key or a stale environment stays stopped, and polling that hasn't been
             # started yet (by poll() or init()) isn't started by changing its interval
             if self._invalid_key or self._stopped or not self._started:
@@ -108,10 +119,10 @@ class PollingEdgeService(EdgeService):
                 self._request_fetch()
 
     # fetches once and acts on the outcome. only the worker thread calls it
-    def _get_updates(self):
+    def _get_updates(self) -> bool:
         result = self._request.fetch(self._still_wanted)
-        if result.max_age:
-            self._apply_max_age(result.max_age)
+        if result.outcome in (FetchOutcome.FEATURES, FetchOutcome.STALE):  # only a 200 or 236 body changes it
+            self._apply_poll_interval(result.poll_interval)
 
         if result.outcome == FetchOutcome.STALE:  # the environment will never change, so stop for good
             with self._cond:
@@ -125,18 +136,19 @@ class PollingEdgeService(EdgeService):
                 self._cancel = True
             log.error("featurehub rejected the API key with status %s, stopped polling %s", result.status,
                       self._request.url())
+        return result.outcome in (FetchOutcome.FEATURES, FetchOutcome.STALE, FetchOutcome.UNCHANGED)
 
     # closed while the request was in flight, so the response is no longer wanted
     def _still_wanted(self) -> bool:
         with self._cond:
             return not self._cancel
 
-    # a Cache-Control max-age replaces the interval, never below the minimum, and never starts polling again when the
-    # interval is 0 (poll once)
-    def _apply_max_age(self, max_age: int):
+    # FeatureHub's pollInterval replaces the interval, shorter or longer; with none the configured one applies again.
+    # it never starts polling again when the configured interval is 0 (poll once)
+    def _apply_poll_interval(self, poll_interval: Optional[int]):
         with self._cond:  # update_interval() can change it from another thread
-            if self._interval > 0:
-                self._interval = max(max_age, _MIN_POLLING_INTERVAL)
+            if self._configured_interval > 0:
+                self._interval = poll_interval if poll_interval else self._configured_interval
 
     # the worker: fetch, then wait for the interval (or until a fetch is asked for), and repeat. it stops when
     # cancelled, when the server says the environment is stale, or - with an interval of 0 - once nothing is waiting
@@ -150,9 +162,11 @@ class PollingEdgeService(EdgeService):
                     self._wakeup.clear()
                     covers = self._requested
 
-                self._get_updates()
+                succeeded = self._get_updates()
 
                 with self._cond:
+                    if succeeded:
+                        self._succeeded = covers
                     self._completed = covers
                     self._last_fetch = time.monotonic()
                     self._cond.notify_all()
@@ -207,11 +221,24 @@ class PollingEdgeService(EdgeService):
             self._worker.start()
         return self._requested
 
-    def _wait_for_fetch(self, request: Optional[int]):
+    # waits on another thread, so a running event loop isn't blocked. if the wait is cancelled (init() has run out of
+    # time) the thread is let go, and the fetch carries on
+    async def _fetched(self, request: Optional[int]):
         if request is None:
             return
+        abandoned = threading.Event()
+        try:
+            await asyncio.to_thread(self._wait_for_fetch, request, abandoned)
+        except asyncio.CancelledError:
+            with self._cond:
+                abandoned.set()
+                self._cond.notify_all()
+            raise
+
+    def _wait_for_fetch(self, request: int, abandoned: threading.Event):
         with self._cond:
-            self._cond.wait_for(lambda: self._completed >= request or self._worker is None or self._cancel)
+            self._cond.wait_for(lambda: self._completed >= request or self._worker is None or self._cancel or
+                                abandoned.is_set())
 
     # must be called holding self._cond. passive polling: whether the features are older than the interval (or have
     # never been fetched) and nothing is being fetched. a failed fetch counts too, so it isn't retried before the
@@ -242,13 +269,14 @@ class PollingEdgeService(EdgeService):
             self._cancel = False
             self._single_fetch = False
             if self._passive and self._started and not self._needs_refresh():
-                return
-            self._started = True
-            request = self._request_fetch()
-        if request is None:  # the environment is stale, so the server told us to stop asking
-            return
-        # wait on another thread so a running event loop isn't blocked
-        await asyncio.to_thread(self._wait_for_fetch, request)
+                # a fetch in flight is only waited for while there are no features to use meanwhile
+                if self._requested <= self._completed or self._repository.is_ready():
+                    return
+                request = self._requested
+            else:
+                self._started = True
+                request = self._request_fetch()
+        await self._fetched(request)  # None if the environment is stale, so the server told us to stop asking
 
     def client_evaluated(self):
         return self._client_eval
@@ -263,22 +291,43 @@ class PollingEdgeService(EdgeService):
     # fetches the features for a new context, or reports the failure for a rejected key. if polling was closed it
     # fetches once and stays closed. once the environment is stale nothing more can be fetched, so the last features
     # are kept
-    async def context_change(self, header: str):
+    async def context_change(self, header: str, attributes: Optional[Dict[str, List[str]]] = None):
         with self._cond:
-            if not self._request.change_context(header) or self._stopped:
+            if not self._request.change_context(header, attributes) or self._stopped:
                 return
             invalid_key = self._invalid_key
             if not invalid_key:
-                if self._cancel:
-                    self._cancel = False
-                    self._single_fetch = True
-                elif not self._single_fetch:
-                    self._started = True
-                request = self._request_fetch()
+                request = self._fetch_context()
+                self._context_request = request
         if invalid_key:  # don't try again with a key the server rejected (the repository already knows it failed)
             self._repository.notify("failed", None)
             return
-        await asyncio.to_thread(self._wait_for_fetch, request)
+        await self._fetched(request)
+
+    # must be called holding self._cond
+    def _fetch_context(self) -> Optional[int]:
+        if self._cancel:
+            self._cancel = False
+            self._single_fetch = True
+        elif not self._single_fetch:
+            self._started = True
+        return self._request_fetch()
+
+    async def same_context(self):
+        with self._cond:
+            if self._stopped or self._invalid_key or self._succeeded >= self._context_request:
+                return
+            in_flight = self._requested > self._completed and self._worker is not None and not self._cancel
+            request = self._requested if in_flight else self._fetch_context()
+        await self._fetched(request)
+
+    @property
+    def context_header(self) -> Optional[str]:
+        return self._request.context
+
+    @context_header.setter
+    def context_header(self, header: Optional[str]):
+        pass  # set by context_change(), on the request
 
     @property
     def cancelled(self):

@@ -22,6 +22,8 @@
       as FeatureHub may hold a quiet connection open that long)
     - streaming notifies the repository of failure on a rejected API key, as polling does
     - updated dependencies based on trivy scan
+    - the README now says that a server evaluated key has one context per config, so changing the context has to be
+      serialised with the reads that depend on it
     - aligned with the FeatureHub SDK protocol specification:
         - the repository has a `readiness` of NotReady, Ready, Stale or Failed, and `connection_failed` and
           `environment_stale` flags. A rejected key or a stale environment after features makes it Stale for good (it
@@ -68,7 +70,7 @@
         - rollout strategies are evaluated as specs/rollout-strategies.yaml describes, checked against its golden
           fixture: stacked percentage strategies now work (a second percentage strategy was never matched), context
           values that are lists match if any value does, booleans and numbers in the context no longer raise, dates
-          and date-times are compared in UTC, semantic versions compare their first three parts numerically, IPv4
+          and date-times are compared in UTC, semantic versions are SemVer 2.0.0 (see below), IPv4
           blocks and short/octal/hex forms are understood, and an invalid pattern, address or version never matches
           (rather than raising). An absent DATE or DATETIME attribute is today / now. Numbers are strict (rollout-strategies.yaml
           strict_number): a string must be exactly a decimal number, never JavaScript's prefix rules. node-semver is no longer a dependency
@@ -79,8 +81,133 @@
           as stale, resets the reconnect delay on any FeatureHub event (bye included, so quiet connections that
           FeatureHub ends with a bye never back off), tells the repository of a lost connection (bye), never waits less
           than 100ms, and the backoff multiplier is configurable with FEATUREHUB_SSE_BACKOFF_MULTIPLIER
-        - a stream that ends less than 10 seconds after it opened is a failure, whatever it delivered, and keeps backing
-          off (typically a cache in front of FeatureHub replaying a closed stream); after 3 in a row a warning is logged
+        - a stream that ends less than 10 seconds after its request was sent is a failure, whatever it delivered, and
+          keeps backing off (typically a cache in front of FeatureHub replaying a closed stream); after 3 in a row a
+          warning is logged
+        - streaming waits longer after a server error (a 5xx, 1xx or 3xx) than after a network error: 10 seconds to
+          start with, configurable with FEATUREHUB_SSE_STATUS_RETRY_DELAY. A `config` event that isn't JSON is ignored
+        - streaming takes a single API key: several raise a `ValueError` (only the first was ever streamed)
+        - an environment in a poll response whose features are null is an environment with no features (the whole
+          poll failed before)
+        - every context of a config compares itself with the context its edge service has (`EdgeService.context_header`),
+          so a context built with the attributes already active no longer leaves readiness Stale, and one whose
+          attributes another context replaced fetches its own again. `context_change()` also takes the attributes
+        - a poll response for a context that changed while it was in flight is discarded, rather than applied as the new
+          context's features
+        - a feature without `l` (it is optional, and false when absent) is a feature: it used to be treated as missing
+        - value interceptors only change features that exist, of the type asked for, converting their value to the
+          feature's type (a value that can't be converted is None, not an exception); they override locked features
+          unless registered with `allow_lock_override=False`
+        - REGEX strategies are ECMAScript patterns, as in the other SDKs: \d, \w and \b are ASCII, \s is JavaScript's
+          whitespace, `(?<name>...)` and `\k<name>` are named groups, and `$` is only the end of the string
+        - `init(wait_for_ready=seconds)` waits for features, raising `FeatureHubNotReadyError` if they don't arrive in
+          time or the key is rejected first; `repository.wait_for_ready(timeout)` is the blocking equivalent
+        - a feature updater (`FeatureUpdater`, or `config.feature_updater()`) changes a feature's value or lock through
+          FeatureHub Edge, for tests (featurehub-protocol.yaml feature_updates), returning the outcome rather than
+          raising
+        - feature snapshots (feature-snapshot-protocol.yaml): `repository.feature_snapshot(context, include_strategies)`
+          and `FeatureSnapshotServer` re-serve features to your own clients, with ETags; `FeatureHubConfig(features_url=...)`
+          polls such a server instead of FeatureHub, with `send_context` to have it evaluate the context; the repository
+          has `features_sha` and `load_feature_snapshot()`
+        - feature stores (feature-store.yaml): `config.add_store()`, `RedisFeatureStore` (the `redis` extra), and
+          `LocalYamlFeatureStore` and `LocalYamlValueInterceptor` (the `yaml` extra, reading FEATUREHUB_LOCAL_YAML). The
+          repository's `notify()` takes the source of the features, and `register_raw_update_listener()` follows every
+          change
+        - the Redis store follows feature-store.yaml 1.3.0:
+            - it follows FeatureHub's updates before it reads from Redis, so none are missed, and what Redis held never
+              replaces newer features FeatureHub has sent
+            - a single update is never written as if it were the whole set. If Redis has lost the features, FeatureHub's
+              next update writes all of them; a refresh only reads
+            - only FeatureHub's features are written, not those of another store (a local YAML file)
+            - features another process wrote that were merged into this process's write reach its repository at the next
+              refresh
+            - a write interrupted by a lost connection is tried again, and a refresh keeps what could not be written.
+              A removal that could not be written does not come back at a refresh, and the next write removes it (unless
+              another process has stored a newer version)
+            - `connected` is false while Redis can't be reached, a client the store creates from a `url` has 5 second
+              timeouts and is closed with the store, and a closed store can't be attached again
+        - the Redis store removes deleted features from Redis. A full set removes
+          the features this process last saw that it leaves out (keeping one another process added since), and a
+          deletion removes the feature by id even if another process wrote first (the TypeScript store kept both)
+        - read-only mode (feature-store.yaml 1.4.0 and featurehub-protocol.yaml 1.5.0): `FeatureHubConfig.read_only(store)`
+          gets features from Redis alone, with no connection to FeatureHub and without writing. The store is read every 5
+          seconds unless it is given a `refresh_interval`; another process has to keep it up to date
+        - calling `init()` again no longer attaches the config's stores twice
+        - streaming no longer stops for good after a very long outage (about 8 hours with the default delays)
+        - each poll makes one request: a server that never answers is given up on after FEATUREHUB_POLLING_REQ_TIMEOUT,
+          not 4 times that, and a Retry-After header doesn't hold the poll up. Streaming reconnects at its own delays
+          only. Redirects are still followed
+        - with passive polling, a second `init()` or `build()` while the first features are being fetched waits for them
+        - a strategy attribute of a type this version doesn't know, and dates or numbers in the context that are out of
+          range, don't match rather than raising
+        - reading a feature just as its first value arrives on another thread no longer raises
+        - a local YAML file with an impossible date, or that isn't UTF-8, is logged rather than raising
+        - a repository subclass whose `find_interceptor` has no `locked` parameter, as in 1.x, keeps working
+        - aligned with featurehub-protocol.yaml 1.6.0, feature-store.yaml 1.5.0, rollout-strategies.yaml 2.1.0 and
+          feature-snapshot-protocol.yaml 2.2.0:
+            - a feature deleted and made again with the same key (it has a new id, and a low version) replaces the old
+              one when a full set arrives from FeatureHub, rather than once its version catches up
+            - when several API keys' environments have a feature with the same key, the one with the highest version is
+              used, whatever their order
+            - building a context with the attributes already active waits for their features if they are still being
+              fetched, and fetches them again if that failed, whatever the polling interval
+              (`EdgeService.same_context()`); if they have arrived it does nothing
+            - after a stream event whose features can't be read, no Last-Event-ID is sent until a full set has arrived,
+              so the change isn't lost
+            - the time given to `init(wait_for_ready=...)` includes the first poll
+            - a Redis store refuses a config with several API keys (it mixed their environments' features), and a
+              `refresh_interval` that isn't more than 0
+            - in read-only mode what Redis holds replaces the features held, whatever their versions, and an API key
+              with no environment id is refused
+            - `FeatureSnapshotServer` refuses a `features_url` config with `send_context`, as every client would get the
+              server's own context's values; the snapshot client forgets its ETag when the context changes
+            - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
+              needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
+        - creating a feature holder (`repository.feature(key)`) while a full set of features is applied on another
+          thread no longer fails
+        - aligned with featurehub-protocol.yaml 1.2.0, feature-snapshot-protocol.yaml 2.0.0 and
+          rollout-strategies.yaml 1.2.0 (as amended by the later versions below):
+            - the polling interval FeatureHub asks for comes from each environment's `pollInterval` (the smallest of at
+              least 5 seconds; the configured interval again when there is none). `Cache-Control: max-age` is no longer
+              read
+            - date-times are UTC always (no offset, and a naive datetime, are UTC, never local time), ISO-8601 only (a
+              lenient parse such as "2021-05-05 10:00:00Z" never matches), compared to the second, and sent to the
+              second (`2026-11-17T02:47:28Z`)
+            - extra headers named `x-featurehub`, `If-None-Match` or `Last-Event-ID` are never sent to FeatureHub
+            - a streaming response with no Content-Type is the stream
+            - readiness is broadcast only when it changes, and the connection failed / environment stale events after
+              the readiness change they cause; `FeatureHubConfig` has `connection_failed`, `environment_stale` and
+              their listeners; `register_feature_listener()` and `register_features_changed_listener()` tell
+              changed features
+            - `init(wait_for_ready=...)` fails if readiness is only Stale because a context change is in progress
+            - a snapshot's sha covers its form and context. the snapshot client computes no SHA
+        - aligned with featurehub-protocol.yaml 1.4.0, rollout-strategies.yaml 2.0.0 and
+          feature-snapshot-protocol.yaml 2.1.0, so sending sdk_version=2 is allowed (it now means the SDK evaluates
+          strategies by rollout-strategies.yaml 2.0.0):
+            - SEMANTIC_VERSION attributes are SemVer 2.0.0: pre-releases are understood, a missing minor or patch is 0,
+              and a value that is not a version never matches (values that are not versions are ignored). NOT_EQUALS
+              and EXCLUDES mean none of the values (they matched if any value was unequal), INCLUDES and EXCLUDES take
+              node-semver ranges (^1.2, ~1.2.3, >=1.0.0 <2.0.0, 1.x || >=3.0.0), and STARTS_WITH, ENDS_WITH and REGEX
+              never match. Ranges are evaluated by `featurehub_sdk.semver`, a port of node-semver 7's (no new
+              dependency)
+            - NUMBER attributes: INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX never match (they compared the
+              number's text)
+            - a context attribute with several values: NOT_EQUALS and EXCLUDES match only if every value does (no
+              value is excluded), where they matched if any did; a value that doesn't convert to the attribute's type
+              is dropped, as if not supplied, and with none left the attribute doesn't match (a DATE or DATETIME is
+              not then given today / now). A custom `StrategyMatcher` can say which values it accepts with
+              `accepts()`; without it every value is kept
+            - BOOLEAN attributes accept only a boolean or "true" / "false" in any case; anything else is not a boolean
+              (it was false)
+            - the golden fixture is the 2.0.0 one (9,493 matcher cases, 465 strategy scenarios), and every case is
+              checked, strategy ids included
+            - an SSE heartbeat (an `ack` whose data is a JSON string, with no id) is ignored, keeps the last event id
+              and counts as the connection working
+            - fhubWhenActive is withdrawn: it is an ordinary attribute and context key, kept in the context and sent in
+              the x-featurehub header like any other. `ApplyFeature(clock=...)` still sets the time used for a DATE or
+              DATETIME attribute the context doesn't supply
+            - a snapshot's ETag is always `"<sha>"`, with no clock part; `feature_snapshot()` and
+              `feature_snapshot_etag()` no longer take `now`, and the repository has no `now()`
 * 1.1.0 - update dependencies
 * 1.0.0 - added in support for server based poll interval changes, stale environments, consistent logging name (now "featurehub_sdk"), updated example to match. Production grade SDK.
 * 0.0.2 - initial release

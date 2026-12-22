@@ -15,6 +15,13 @@ from flask_cors import CORS
 from featurehub_sdk.client_context import ClientContext
 from featurehub_sdk.version import sdk_version
 from featurehub_sdk.featurehub_config import FeatureHubConfig
+from featurehub_sdk.snapshot_server import FeatureSnapshotServer
+
+# GET /features re-serves this server's features to its own clients (feature snapshots). A request with no query
+# parameters is evaluated as for an empty context unless this is True, when it gets the features with their strategies
+# (for clients that evaluate locally, such as FeatureHubConfig(features_url=...) without send_context). Serving
+# strategies exposes every one of them and their values: only do it for clients you trust
+SERVE_STRATEGIES_WITHOUT_CONTEXT = False
 
 app = None
 
@@ -83,6 +90,14 @@ def create_app(config=None):
         else:
             return "hello world"
 
+
+    snapshots = FeatureSnapshotServer(fh_config,
+                                      include_strategies_without_context=SERVE_STRATEGIES_WITHOUT_CONTEXT)
+
+    @app.route("/features")
+    def features():
+        answer = snapshots.handle(request.query_string, request.headers.get("If-None-Match"))
+        return Response(answer.body, status=answer.status, headers=answer.headers)
 
     @app.route("/foo/<someId>")
     def foo_url_arg(someId):

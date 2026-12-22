@@ -33,23 +33,41 @@ class ServerEvalFeatureContextTest(TestCase):
         self.mock_repo = MagicMock()
         self.mock_feature = MagicMock()
         self.mock_edge = MagicMock()
+        self.mock_edge.context_header = None  # no context has been sent yet
         self.mock_repo.feature.return_value = self.mock_feature
         self.client_context = ServerEvalFeatureContext(self.mock_repo, self.mock_edge)
 
     def test_build_waits_for_edge_poll_when_no_attrs(self):
         asyncio.run(self.client_context.build())
 
-        self.mock_edge.poll.assert_called_once_with()
+        self.mock_edge.same_context.assert_called_once_with()
 
     def test_sync_build_works(self):
         self.client_context.build_sync()
-        self.mock_edge.poll.assert_called_once_with()
+        self.mock_edge.same_context.assert_called_once_with()
 
     def test_encodes_attributes_and_changes_headers_when_attrs(self):
         asyncio.run(self.client_context.user_key('fred').attribute_values('piffle', ['a+', 'b', 'c']).build())
 
         self.mock_repo.not_ready.assert_called_once()
-        self.mock_edge.context_change.assert_called_once_with('piffle=a%2B%2Cb%2Cc,userkey=fred')
+        self.mock_edge.context_change.assert_called_once_with('piffle=a%2B%2Cb%2Cc,userkey=fred',
+                                                              {'userkey': ['fred'], 'piffle': ['a+', 'b', 'c']})
+        self.assertEqual(self.mock_edge.context_header, 'piffle=a%2B%2Cb%2Cc,userkey=fred')
+
+    def test_the_same_context_as_the_edge_service_has_changes_nothing(self):
+        # another context of the same config already asked for these attributes
+        self.mock_edge.context_header = 'userkey=ling'
+        asyncio.run(self.client_context.user_key('ling').build())
+        self.mock_repo.not_ready.assert_not_called()
+        self.mock_edge.context_change.assert_not_called()
+
+    def test_a_context_changed_by_another_is_fetched_again(self):
+        asyncio.run(self.client_context.user_key('ling').build())
+        # another context of the same config changes it to orm
+        self.mock_edge.context_header = 'userkey=orm'
+        asyncio.run(self.client_context.build())
+        self.assertEqual(self.mock_edge.context_change.call_count, 2)
+        self.assertEqual(self.mock_edge.context_change.call_args.args[0], 'userkey=ling')
 
     def test_requests_feature_do_not_use_with_context(self):
         self.client_context.feature('X')
@@ -90,7 +108,7 @@ class XFeatureHubHeaderTest(TestCase):
         self.assertEqual(wire_value('kornaphat'), 'kornaphat')
         self.assertEqual(wire_value(StrategyAttributeCountryName.Thailand), 'thailand')
         self.assertEqual(wire_value(datetime(2026, 11, 17, 9, 47, 28, tzinfo=timezone(timedelta(hours=7)))),
-                         '2026-11-17T02:47:28.000Z')
+                         '2026-11-17T02:47:28Z')
         self.assertEqual(wire_value(date(2026, 11, 17)), '2026-11-17')
 
     def test_context_builder_values(self):

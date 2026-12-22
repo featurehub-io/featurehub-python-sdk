@@ -25,6 +25,14 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/featurehub-io/featurehub-python-sdk"
 
+[project.optional-dependencies]
+yaml = [
+    "pyyaml==6.*",
+]
+redis = [
+    "redis==6.*",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
@@ -42,3 +50,10 @@ module-name = "featurehub_sdk"
 module-root = ""
 source-exclude = ["featurehub_sdk/test", "featurehub_sdk/src", "**/__pycache__"]
 wheel-exclude = ["featurehub_sdk/test", "featurehub_sdk/src", "**/__pycache__"]
+
+[dependency-groups]
+dev = [
+    "fakeredis==2.*",
+    "pyyaml==6.*",
+    "redis==6.*",
+]

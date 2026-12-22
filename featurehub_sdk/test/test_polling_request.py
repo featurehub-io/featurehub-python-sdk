@@ -55,10 +55,10 @@ class PollingRequestTest(unittest.TestCase):
         self.repo.notify.assert_not_called()
         self.assertIsNone(self.request._etag)
 
-    def test_the_max_age_is_reported(self):
-        result = self._fetch(_response(headers={'cache-control': 'private, max-age=20'}))
-        self.assertEqual(result.max_age, 20)
-        self.assertIsNone(self._fetch(_response(headers={'cache-control': 'no-store'})).max_age)
+    def test_the_poll_interval_is_reported_and_cache_control_is_not(self):
+        result = self._fetch(_response(body='[{"id": "e1", "pollInterval": 20}, {"id": "e2", "pollInterval": 45}]'))
+        self.assertEqual(result.poll_interval, 20)
+        self.assertIsNone(self._fetch(_response(headers={'cache-control': 'private, max-age=20'})).poll_interval)
 
     def test_the_etag_is_sent_until_the_context_changes(self):
         self._fetch(_response(headers={'etag': '"lingorm"'}))

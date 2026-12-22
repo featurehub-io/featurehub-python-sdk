@@ -18,6 +18,29 @@ _DURATION_UNITS = {'ms': 1e-3, 's': 1.0, 'm': 60.0, 'h': 3600.0}
 # FEATUREHUB_SSE_BACKOFF_MULTIPLIER is a number, not a duration
 _NUMBER = re.compile(r'[0-9]+(\.[0-9]+)?')
 
+# the shortest polling interval (seconds) other than 0. only the SDK's own tests change it
+MIN_POLLING_INTERVAL = 5
+
+_TEST_POLLING_ENV = 'FEATUREHUB_TEST_POLLING'
+_test_polling: Optional[bool] = None
+
+
+# test mode: FEATUREHUB_TEST_POLLING=true, for test processes only (featurehub-protocol.yaml
+# polling_transport.interval.test_mode), allows any polling interval above 0. read once
+def test_polling() -> bool:
+    global _test_polling
+    if _test_polling is None:
+        _test_polling = (os.environ.get(_TEST_POLLING_ENV) or '').strip().lower() == 'true'
+        if _test_polling:
+            log.warning("%s is on: the minimum polling interval is off. never use it in production", _TEST_POLLING_ENV)
+    return _test_polling
+
+
+# the smallest pollInterval from FeatureHub that is used: the minimum interval, or 1 second in test mode
+def minimum_server_poll_interval() -> int:
+    return 1 if test_polling() else MIN_POLLING_INTERVAL
+
+
 # the protocol generation this SDK speaks to Edge (featurehub-protocol.yaml spec.sdk_version), sent as the sdk_version
 # query parameter on every request. it changes only when the wire protocol changes, not with the SDK's own version
 PROTOCOL_SDK_VERSION = "2"
@@ -32,6 +55,14 @@ def parse_duration(value: str) -> float:
     if match.group('unit') is None:  # "0"
         return 0.0
     return float(match.group('number')) * _DURATION_UNITS[match.group('unit')]
+
+
+# one attempt for each request: when to try again is the SDK's decision (the polling interval, or streaming's backoff).
+# urllib3 would otherwise make 4, each with the whole timeout, and wait as long as a Retry-After says. redirects are
+# still followed, up to 3
+def _no_retries() -> urllib3.Retry:
+    return urllib3.Retry(total=None, connect=0, read=0, status=0, other=0, redirect=3,
+                         respect_retry_after_header=False)
 
 
 # reads a positive duration (parse_duration) from an environment variable, in seconds, falling back to the default if
@@ -76,16 +107,26 @@ def _edge_url(host: str, path: str, params: List[Tuple[str, str]]) -> str:
     return urlunsplit((parts.scheme, parts.netloc, base + path, query, ''))
 
 
-# the headers for a request: the application's extra headers, then the SDK's own, which win over an extra header of the
-# same name (header names are case-insensitive)
-def _request_headers(extra: Optional[Dict[str, str]], sdk_headers: Dict[str, str]) -> urllib3.HTTPHeaderDict:
-    headers = urllib3.HTTPHeaderDict(extra or {})
+# the SDK's own protocol headers to FeatureHub Edge: an extra header with one of these names (in any case) is never
+# sent, whether or not the SDK sends its own on that request. an application's If-None-Match could pin every poll to a
+# stale ETag, and its Last-Event-ID could tell Edge a new context has nothing new
+EDGE_PROTOCOL_HEADERS = ('x-featurehub', 'if-none-match', 'last-event-id')
+
+
+# the headers for a request: the application's extra headers (less any named in `protected`), then the SDK's own, which
+# win over an extra header of the same name (header names are case-insensitive)
+def _request_headers(extra: Optional[Dict[str, str]], sdk_headers: Dict[str, str],
+                     protected=EDGE_PROTOCOL_HEADERS) -> urllib3.HTTPHeaderDict:
+    headers = urllib3.HTTPHeaderDict({k: v for k, v in (extra or {}).items() if k.lower() not in protected})
     for name, value in sdk_headers.items():
         headers[name] = value
     return headers
 
 
 class EdgeService:
+    # the x-featurehub header of the context last sent (see context_header)
+    _context_header: Optional[str] = None
+
     async def poll(self):
         pass
 
@@ -95,8 +136,28 @@ class EdgeService:
     def close(self):
         pass
 
-    async def context_change(self, header: str):
+    # the context has changed (server evaluated keys, or a snapshot client sending its context): fetch the features
+    # for it. header is its x-featurehub header, and attributes the same attributes as name -> values (as strings),
+    # for a source that takes the context another way (a snapshot server takes them as query parameters)
+    async def context_change(self, header: str, attributes: Optional[Dict[str, List[str]]] = None):
         pass
+
+    # a context was built that is already the current one. returns once its features have arrived: if they are being
+    # fetched it waits for them, and if that failed it fetches them again (featurehub-protocol.yaml
+    # polling_transport.context_changed.same_context). this default only makes sure it has started
+    async def same_context(self):
+        if self.context_header is None:
+            await self.poll()
+
+    # the x-featurehub header of the context this edge service is fetching for, '' for an empty one, or None if it has
+    # never been given one. a context compares itself with it, so every context of a config shares this one
+    @property
+    def context_header(self) -> Optional[str]:
+        return self._context_header
+
+    @context_header.setter
+    def context_header(self, header: Optional[str]):
+        self._context_header = header
 
     # called as features are read: a passive poller fetches if its features are older than its interval. it must not
     # block. other edge services do nothing

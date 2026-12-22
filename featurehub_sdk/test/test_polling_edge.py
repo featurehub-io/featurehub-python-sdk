@@ -2,10 +2,11 @@ from unittest import TestCase
 from unittest.mock import patch, MagicMock
 
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
-from featurehub_sdk import polling_edge_service
+from featurehub_sdk import polling_edge_service, edge_service
 from featurehub_sdk.polling_edge_service import PollingEdgeService
 
 import asyncio
+import json
 import os
 import threading
 import time
@@ -44,14 +45,16 @@ class PollingEdgeServiceTest(TestCase):
             resp = MagicMock(name="http-response")
             resp.status = 200
             resp.headers = {'cache-control': 'private, max-age=20', 'etag': 'abcde'}
-            resp.data = self._data_mock()
+            resp.data = MagicMock(name='data-mock')
+            resp.data.decode.return_value = '[{"id": "e1", "features": [], "pollInterval": 20}]'
             http_mock.request.return_value = resp
             repo = MagicMock(spec=FeatureHubRepository)
 
             poller = PollingEdgeService('http://localhost/', ['123'], repo, 30)
             asyncio.run(poller.poll())
             self.assertEqual(poller.interval, 20)
-            resp.headers = {'cache-control': 'private, max-age=16'}
+            resp.headers = {'cache-control': 'private, max-age=99'}
+            resp.data.decode.return_value = '[{"id": "e1", "features": [], "pollInterval": 16}]'
             resp.status = 236
             asyncio.run(poller.poll())
             repo.mark_environment_stale.assert_called_once_with()
@@ -370,7 +373,7 @@ class PollingEdgeServiceTest(TestCase):
             poller, repo = self._poller_returning(http_class_mock, '[]', interval=60)
             asyncio.run(poller.poll())
             try:
-                with patch.object(polling_edge_service, '_MIN_POLLING_INTERVAL', 0):
+                with patch.object(edge_service, 'MIN_POLLING_INTERVAL', 0):
                     poller.update_interval(0.05)
                 deadline = time.monotonic() + 2
                 while http_class_mock.return_value.request.call_count < 2 and time.monotonic() < deadline:
@@ -444,9 +447,12 @@ class PollingProtocolTest(TestCase):
                 asyncio.run(poller.poll())
             repo.notify.assert_not_called()
 
-    def test_max_age_does_not_start_polling_with_an_interval_of_zero(self):
+    def _body(self, *intervals):
+        return json.dumps([{'id': f'e{i}', 'features': [], 'pollInterval': v} for i, v in enumerate(intervals)])
+
+    def test_poll_interval_does_not_start_polling_with_an_interval_of_zero(self):
         with patch("urllib3.PoolManager") as http_class_mock:
-            poller, repo = self._poller(http_class_mock, headers={'cache-control': 'max-age=20'}, interval=0)
+            poller, repo = self._poller(http_class_mock, body=self._body(20), interval=0)
             asyncio.run(poller.poll())
             worker = poller._worker
             if worker:
@@ -455,24 +461,66 @@ class PollingProtocolTest(TestCase):
             self.assertIsNone(poller._worker)
             self.assertEqual(http_class_mock.return_value.request.call_count, 1)
 
-    def test_max_age_below_the_minimum_is_raised_to_it(self):
+    # featurehub-protocol.yaml featurehub_edge.polling.poll_interval.examples
+    def test_poll_interval_examples(self):
+        for intervals, expected in (((30,), 30), ((120,), 120), ((45, 20, None), 20), ((3, 40), 40), ((5,), 5),
+                                    ((4, 5), 5), ((), 60), ((1,), 60), ((30.5,), 60), ((True,), 60)):
+            with patch("urllib3.PoolManager") as http_class_mock:
+                poller, repo = self._poller(http_class_mock, body=self._body(*intervals), interval=60)
+                asyncio.run(poller.poll())
+                try:
+                    self.assertEqual(poller.interval, expected, intervals)
+                finally:
+                    poller.close()
+
+    def test_a_response_without_a_poll_interval_returns_to_the_configured_one(self):
         with patch("urllib3.PoolManager") as http_class_mock:
-            poller, repo = self._poller(http_class_mock, headers={'cache-control': 'max-age=1'})
+            poller, repo = self._poller(http_class_mock, body=self._body(30), interval=60)
             asyncio.run(poller.poll())
             try:
-                self.assertEqual(poller.interval, 5)
+                self.assertEqual(poller.interval, 30)
+                http_class_mock.return_value.request.return_value.data.decode.return_value = '[{"id": "e1"}]'
+                asyncio.run(poller.poll())
+                self.assertEqual(poller.interval, 60)
             finally:
                 poller.close()
 
-    def test_max_age_is_ignored_on_other_responses(self):
+    # featurehub-protocol.yaml polling-cache-control-ignored
+    def test_cache_control_is_never_the_interval(self):
+        with patch("urllib3.PoolManager") as http_class_mock:
+            poller, repo = self._poller(http_class_mock, headers={'cache-control': 'max-age=10'})
+            asyncio.run(poller.poll())
+            try:
+                self.assertEqual(poller.interval, 30)
+            finally:
+                poller.close()
+
+    # featurehub-protocol.yaml polling-poll-interval-only-on-success
+    def test_other_responses_leave_the_interval(self):
         for status in (304, 429, 502, 503):
             with patch("urllib3.PoolManager") as http_class_mock:
-                poller, repo = self._poller(http_class_mock, status=status, headers={'cache-control': 'max-age=60'})
+                poller, repo = self._poller(http_class_mock, status=status, body=self._body(10))
                 asyncio.run(poller.poll())
                 try:
                     self.assertEqual(poller.interval, 30, status)
                 finally:
                     poller.close()
+
+    # featurehub-protocol.yaml environment-test-polling
+    def test_test_mode(self):
+        for value, on in (('true', True), (' TRUE ', True), ('false', False), ('yes', False), (None, False)):
+            with patch.dict(os.environ, {} if value is None else {'FEATUREHUB_TEST_POLLING': value}, clear=True), \
+                    patch.object(edge_service, '_test_polling', None):
+                if on:
+                    with self.assertLogs('featurehub_sdk', level='WARNING'):
+                        polling_edge_service.validate_poll_interval(0.5)
+                    self.assertEqual(edge_service.minimum_server_poll_interval(), 1)
+                else:
+                    with self.assertRaises(ValueError):
+                        polling_edge_service.validate_poll_interval(0.5)
+                    self.assertEqual(edge_service.minimum_server_poll_interval(), 5)
+                with self.assertRaises(ValueError):
+                    polling_edge_service.validate_poll_interval(-1)
 
     def test_interval_validation(self):
         repo = MagicMock(spec=FeatureHubRepository)
@@ -486,14 +534,18 @@ class PollingProtocolTest(TestCase):
             poller.update_interval(4)
         self.assertEqual(poller.interval, 0)
 
-    def test_extra_headers_are_sent_and_x_featurehub_wins(self):
+    # featurehub-protocol.yaml extra-headers-precedence
+    def test_extra_headers_are_sent_but_never_the_sdks_own(self):
         with patch("urllib3.PoolManager") as http_class_mock:
             poller, repo = self._poller(http_class_mock, interval=0,
-                                        extra_headers={'X-Gateway': 'omu&co', 'X-FeatureHub': 'userkey=kwong'})
+                                        extra_headers={'X-Gateway': 'omu&co', 'X-FeatureHub': 'userkey=kwong',
+                                                       'if-none-match': '"juad"', 'LAST-EVENT-ID': '7'})
             asyncio.run(poller.poll())
             headers = http_class_mock.return_value.request.call_args.kwargs['headers']
             self.assertEqual(headers['X-Gateway'], 'omu&co')
-            self.assertEqual(headers['x-featurehub'], 'userkey=kwong')  # no context yet, so it is sent as given
+            # not sent even though the SDK isn't sending its own (no context, no ETag)
+            for name in ('x-featurehub', 'If-None-Match', 'Last-Event-ID'):
+                self.assertNotIn(name, headers)
             asyncio.run(poller.context_change('userkey=orm'))
             headers = http_class_mock.return_value.request.call_args.kwargs['headers']
             self.assertEqual(headers['X-Gateway'], 'omu&co')

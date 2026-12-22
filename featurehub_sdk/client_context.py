@@ -9,6 +9,7 @@ import math
 import urllib.parse
 import asyncio
 
+from featurehub_sdk.date_times import format_date_time
 from featurehub_sdk.edge_service import EdgeService
 from featurehub_sdk.interceptors import InterceptorValue
 from featurehub_sdk.strategy_attribute_country_name import StrategyAttributeCountryName
@@ -192,10 +193,23 @@ class RolloutStrategy:
 class Applied:
     _matched: bool
     _value: Any
+    _strategy_id: Optional[str]
+    _split: bool
 
-    def __init__(self, matched: bool, value: Any):
+    # strategy_id is the id of the strategy that matched, and split whether it was a percentage rollout
+    def __init__(self, matched: bool, value: Any, strategy_id: Optional[str] = None, split: bool = False):
         self._matched = matched
         self._value = value
+        self._strategy_id = strategy_id
+        self._split = split
+
+    @property
+    def strategy_id(self) -> Optional[str]:
+        return self._strategy_id
+
+    @property
+    def split(self) -> bool:
+        return self._split
 
     @property
     def value(self):
@@ -222,8 +236,8 @@ class InternalFeatureRepository:
     def feature(self, key: str) -> FeatureState:
         pass
 
-    # is there an interceptor for this feature value?
-    def find_interceptor(self, feature_value: str) -> Optional[InterceptorValue]:
+    # is there an interceptor for this feature value? for a locked feature, only one registered to override locks
+    def find_interceptor(self, feature_value: str, locked: bool = False) -> Optional[InterceptorValue]:
         pass
 
     # is the repo ready? has it had at least one set of features from any source?
@@ -418,8 +432,8 @@ def wire_value(value: Any) -> str:
             return wire_value(float(value))
         return str(int(value)) if value == value.to_integral_value() else str(value)
     if isinstance(value, datetime):
-        # a naive datetime is taken as local time, as datetime.astimezone() does
-        return value.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        # UTC to the second (any fraction dropped); a naive datetime is UTC, never local time
+        return format_date_time(value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc))
     if isinstance(value, date):
         return value.isoformat()
     return str(value)
@@ -446,11 +460,62 @@ def x_featurehub_header(attributes: Dict[str, Any]) -> str:
     return ",".join(sorted(parts))
 
 
+# the attributes as they are sent to a source that is told the context: name -> its values as strings (wire_value),
+# userkey first. attributes with no values are left out
+def wire_attributes(attributes: Dict[str, Any]) -> Dict[str, List[str]]:
+    result: Dict[str, List[str]] = {}
+    for key in sorted(attributes, key=lambda k: k != ClientContext.USER_KEY):
+        values = attributes[key]
+        if values is None:
+            continue
+        if not isinstance(values, (list, tuple)):
+            values = [values]
+        values = [wire_value(v) for v in values if v is not None]
+        if values:
+            result[key] = values
+    return result
+
+
+class InvalidContextError(ValueError):
+    """an evaluation context with a value that is not a string, number, boolean or date-time (or a list of them)"""
+
+
+# the attribute names FeatureHub knows (the Edge API's StrategyAttributeWellKnownNames), recognised case-insensitively
+WELL_KNOWN_ATTRIBUTES = ('device', 'country', 'platform', 'userkey', 'session', 'version')
+
+_CONTEXT_VALUE_TYPES = (str, int, float, Decimal, bool, date, datetime, Enum)
+
+
+# an evaluation context in map form (as OpenFeature's, or a request's query parameters) as FeatureHub attributes
+# (featurehub-protocol.yaml encoding.evaluation_context): null values are skipped, targetingKey or userkey (in any case)
+# becomes userkey with its value stringified, the well known names are lowercased, and any other name is kept as it
+# is. userkey comes first. raises InvalidContextError for a value that is not allowed (an object, or a list holding one)
+def map_evaluation_context(context: Optional[Dict[str, Any]]) -> Dict[str, List[Any]]:
+    mapped: Dict[str, List[Any]] = {}
+    for key, value in (context or {}).items():
+        if value is None:
+            continue
+        values = list(value) if isinstance(value, (list, tuple)) else [value]
+        for v in values:
+            if v is not None and not isinstance(v, _CONTEXT_VALUE_TYPES):
+                raise InvalidContextError(f"context attribute {key!r} has a value that is not allowed: {v!r}")
+        values = [v for v in values if v is not None]
+        name = str(key)
+        if name.lower() in ('targetingkey', ClientContext.USER_KEY):
+            name = ClientContext.USER_KEY
+            values = [wire_value(v) for v in values]
+        elif name.lower() in WELL_KNOWN_ATTRIBUTES:
+            name = name.lower()
+        mapped[name] = values
+    return {k: mapped[k] for k in sorted(mapped, key=lambda k: k != ClientContext.USER_KEY)}
+
+
 class ServerEvalFeatureContext(ClientContext):
     # server eval feature context needs to evaluate the context on the server, so we need to wrap up the
     # context in a bunch of url encoded key value pairs and send it off to the edge service to be updated and
-    # refreshed
-    _old_header: Optional[str] = None
+    # refreshed.
+    # a FeatureHubConfig has ONE context for all of these: they share the edge service and its repository, so building
+    # one with other attributes changes the features every other one reads. see the README
     _current_edge: Optional[EdgeService]
 
     def __init__(self, repo: InternalFeatureRepository, edge: EdgeService):
@@ -459,15 +524,16 @@ class ServerEvalFeatureContext(ClientContext):
 
     async def build(self) -> ClientContext:
         new_header = x_featurehub_header(self._attributes)
+        # compared with the context the edge service has, not one this object last sent: another context may have
+        # changed it since, and then these attributes have to be fetched again
+        current = self._current_edge.context_header
 
-        if self._old_header is None and len(new_header) == 0:
-            await self._current_edge.poll()  # just make sure we have started
-        elif new_header != self._old_header: # make sure it changed
-            self._old_header = new_header
-
+        if new_header == (current or ''):
+            await self._current_edge.same_context()  # its features may still be on their way, or have failed to come
+        else:
+            self._current_edge.context_header = new_header
             self._repository.not_ready()
-
-            await self._current_edge.context_change(new_header)
+            await self._current_edge.context_change(new_header, wire_attributes(self._attributes))
 
         return self
 

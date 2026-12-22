@@ -312,10 +312,14 @@ class FeatureHubRepositoryListenerTest(unittest.TestCase):
     def test_readiness_listener_gets_the_current_readiness_at_once(self):
         self.assertEqual(self.readiness, [Readiness.NotReady])
 
-    def test_every_full_set_that_leaves_it_ready_is_broadcast(self):
+    # featurehub-protocol.yaml readiness-broadcast: only changes are broadcast
+    def test_a_full_set_that_leaves_it_ready_is_not_broadcast(self):
         self.repo.notify('features', [_feature()])
         self.repo.notify('features', [_feature()])
-        self.assertEqual(self.readiness, [Readiness.NotReady, Readiness.Ready, Readiness.Ready])
+        self.assertEqual(self.readiness, [Readiness.NotReady, Readiness.Ready])
+        self.repo.not_ready()  # a context change
+        self.repo.notify('features', [_feature()])
+        self.assertEqual(self.readiness, [Readiness.NotReady, Readiness.Ready, Readiness.Stale, Readiness.Ready])
 
     def test_single_features_bye_and_invalid_payloads_are_not_broadcast(self):
         self.repo.notify('features', [_feature()])

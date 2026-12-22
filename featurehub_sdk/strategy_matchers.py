@@ -9,9 +9,12 @@ import math
 import re
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from murmurhash2 import murmurhash3
+
+from featurehub_sdk.date_times import Clock, format_date_time, parse_instant, utc_now
+from featurehub_sdk.semver import SemVer, SemVerRange
 
 from featurehub_sdk.client_context import ClientContext, RolloutStrategyAttributeConditional, \
     RolloutStrategyFieldType, RolloutStrategy, RolloutStrategyAttribute, Applied, wire_value
@@ -60,11 +63,21 @@ def _utf16(s: str) -> bytes:
     return s.encode('utf-16-be', 'surrogatepass')
 
 
+def _plain(value: Any) -> Any:
+    # e.g. StrategyAttributeCountryName: matched by its value
+    return value.value if isinstance(value, Enum) else value
+
+
 class StrategyMatcher:
+    # whether a value from the context converts to this matcher's type (rollout-strategies.yaml
+    # algorithm.attributes_match): one that doesn't is dropped, as if the context had not supplied it. a matcher that
+    # doesn't say accepts everything
+    def accepts(self, supplied_value: Any) -> bool:
+        return True
+
     # supplied_value is one value from the context. a matcher never raises: anything it can't evaluate doesn't match
     def match(self, supplied_value: Any, attr: RolloutStrategyAttribute) -> bool:
-        if isinstance(supplied_value, Enum):  # e.g. StrategyAttributeCountryName: matched by its value
-            supplied_value = supplied_value.value
+        supplied_value = _plain(supplied_value)
         if supplied_value is None:
             return False
         try:
@@ -115,10 +128,112 @@ def _string_match(supplied: str, conditional: Conditional, values: List[str]) ->
     return False
 
 
+# JavaScript's whitespace (\s) and everything else (\S), as the characters of a class
+_JS_SPACE = '\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+_JS_NOT_SPACE = ('\\x00-\x08\x0e-\x1f!-\u009f\u00a1-\u167f\u1681-\u1fff\u200b-\u2027\u202a-\u202e\u2030-\u205e'
+                 '\u2060-\u2fff\u3001-\ufefe\uff00-\U0010ffff')
+
+# the letters that mean something after a backslash in JavaScript; any other is itself (Python has more: \A, \Z, \a)
+_JS_ESCAPES = 'dDwWsSbBfnrtvcxuk'
+_COUNTED = re.compile(r'(?<!\\)\{[0-9]+(,[0-9]*)?\}$')
+_HEX = re.compile(r'x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}')
+
+
+# { is only a quantifier in these forms; anywhere else it is itself
+_QUANTIFIER = re.compile(r'\{[0-9]+(,[0-9]*)?\}')
+# what can follow (? : a group that isn't captured, looks around, is named or changes flags for itself alone. Python has
+# more, (?i) for the whole pattern among them
+_GROUP = re.compile(r'\(\?(:|=|!|<=|<!|<[^=!]|[ims]*(-[ims]+)?:)')
+
+
+# an escape (pattern[i] is the backslash) that is the same inside a class and outside, as a Python one, and where it ends
+def _js_escape(pattern: str, i: int) -> Tuple[str, int]:
+    n = pattern[i + 1]
+    if n in 'xu':
+        found = _HEX.match(pattern, i + 1)
+        return ('\\' + found.group(), found.end()) if found else (n, i + 2)
+    if n.isascii() and n.isalpha() and n not in _JS_ESCAPES:
+        return n, i + 2
+    return '\\' + n, i + 2
+
+
+# one member of a class at pattern[i]: its Python text, whether it is a set of characters (\w), and where it ends
+def _js_class_atom(pattern: str, i: int) -> Tuple[str, bool, int]:
+    c = pattern[i]
+    if c != '\\' or i + 1 == len(pattern):
+        return ('\\' + c if c in '[-&|~^' else c), False, i + 1
+    n = pattern[i + 1]
+    if n in 'sS':
+        return (_JS_SPACE if n == 's' else _JS_NOT_SPACE), True, i + 2
+    if n in 'dDwW':
+        return c + n, True, i + 2
+    text, end = _js_escape(pattern, i)
+    return text, False, end
+
+
+# a character class (pattern[i] is its [) as a Python one, and where it ends. a hyphen next to a set of characters is
+# itself ([\w-.]), where Python raises an error; [^] is any character and [] none
+def _js_class(pattern: str, i: int) -> Tuple[str, int]:
+    i += 1
+    negated = pattern.startswith('^', i)
+    if negated:
+        i += 1
+    if pattern.startswith(']', i):
+        return (r'[\s\S]' if negated else '(?!)'), i + 1
+    out = ['[^' if negated else '[']
+    while i < len(pattern) and pattern[i] != ']':
+        text, is_set, i = _js_class_atom(pattern, i)
+        out.append(text)
+        if pattern.startswith('-', i) and i + 1 < len(pattern) and pattern[i + 1] != ']':
+            to, to_is_set, i = _js_class_atom(pattern, i + 1)
+            out.append((r'\-' if is_set or to_is_set else '-') + to)
+    if i >= len(pattern):
+        raise _Invalid()
+    return ''.join(out) + ']', i + 1
+
+
+# an ECMAScript pattern as a Python one (rollout-strategies.yaml js_conversions.regex, regex_vectors): \d, \w and \b are
+# ASCII, \s is JavaScript's whitespace, (?<name>...) and \k<name> are named groups, $ is the end of the string only
+# (Python's also matches before a final newline), and classes and needless escapes are read as JavaScript does
+def _js_pattern(pattern: str) -> str:
+    out = []
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == '\\' and i + 1 < len(pattern):
+            n = pattern[i + 1]
+            if n in 'sS':
+                text, end = f"[{'^' if n == 'S' else ''}{_JS_SPACE}]", i + 2
+            elif n == 'k' and pattern.startswith('<', i + 2) and '>' in pattern[i + 3:]:
+                end = pattern.index('>', i + 3)
+                text, end = f'(?P={pattern[i + 3:end]})', end + 1
+            else:
+                text, end = _js_escape(pattern, i)
+        elif c == '[':
+            text, end = _js_class(pattern, i)
+        elif c == '$':
+            text, end = r'\Z', i + 1
+        elif c == '.':
+            text, end = '[^\n\r\u2028\u2029]', i + 1
+        elif c == '{' and not _QUANTIFIER.match(pattern, i):
+            text, end = r'\{', i + 1
+        elif pattern.startswith('(?', i) and not _GROUP.match(pattern, i):
+            raise _Invalid()
+        elif c == '+' and (out[-1:] in (['*'], ['+'], ['?']) or _COUNTED.search(''.join(out))):
+            raise _Invalid()  # a possessive quantifier: only Python has them
+        elif pattern.startswith('(?<', i) and not pattern.startswith(('(?<=', '(?<!'), i):
+            text, end = '(?P<', i + 3
+        else:
+            text, end = c, i + 1
+        out.append(text)
+        i = end
+    return ''.join(out)
+
+
 def _regex(pattern: str) -> re.Pattern:
     try:
-        return re.compile(pattern)
-    except re.error:
+        return re.compile(_js_pattern(pattern), re.ASCII)
+    except (re.error, ValueError):
         raise _Invalid()
 
 
@@ -135,28 +250,27 @@ _NUMBER = re.compile(r'[+-]?[0-9]+(\.[0-9]+)?')
 def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value) if math.isfinite(value) else None
-    if isinstance(value, str) and _NUMBER.fullmatch(value):
-        return float(value)
-    if isinstance(value, Decimal) and value.is_finite():
-        return float(value)
-    return None
+    if not isinstance(value, (int, float, Decimal)) and not (isinstance(value, str) and _NUMBER.fullmatch(value)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):  # an integer too big for a float, or a signalling NaN
+        return None
+    return number if math.isfinite(number) else None
 
 
 class NumberMatcher(StrategyMatcher):
-    _STRING_CONDITIONALS = (Conditional.StartsWith, Conditional.EndsWith, Conditional.Includes,
-                            Conditional.Excludes, Conditional.Regex)
+    def accepts(self, supplied_value: Any) -> bool:
+        return _number(_plain(supplied_value)) is not None
 
+    # INCLUDES, EXCLUDES, STARTS_WITH, ENDS_WITH and REGEX never match a NUMBER (rollout-strategies.yaml 2.0.0
+    # matchers.NUMBER): 1.x applied them to the number written as a string, which had no useful meaning
     def _match(self, supplied_value: Any, attr: RolloutStrategyAttribute) -> bool:
         supplied = _number(supplied_value)
         if supplied is None:  # not a number, so nothing matches
             return False
         conditional = attr.conditional
         values = [n for n in (_number(v) for v in _values(attr)) if n is not None]  # values that aren't numbers are ignored
-        if conditional in self._STRING_CONDITIONALS:
-            # these compare the number's text with the values' text, so 100.0 STARTS_WITH 1
-            return _string_match(_text(supplied), conditional, [_text(v) for v in values])
 
         if conditional == Conditional.Equals:
             return _any(values, lambda v: supplied == v)
@@ -173,97 +287,100 @@ class NumberMatcher(StrategyMatcher):
         return False
 
 
-_VERSION_PART = re.compile(r'\d+')
-
-
-# compares the first three dot separated parts numerically; a part that is missing or not a number sorts below any
-# number, and two of them are equal. pre-release and build suffixes are not understood
-def _compare_versions(a: str, b: str) -> int:
-    pa, pb = a.split('.'), b.split('.')
-    for i in range(3):
-        na = int(pa[i]) if i < len(pa) and _VERSION_PART.fullmatch(pa[i]) else None
-        nb = int(pb[i]) if i < len(pb) and _VERSION_PART.fullmatch(pb[i]) else None
-        if na is None and nb is None:
-            continue
-        if na is None:
-            return -1
-        if nb is None:
-            return 1
-        if na != nb:
-            return 1 if na > nb else -1
-    return 0
-
-
 class SemanticVersionMatcher(StrategyMatcher):
+    """SemVer 2.0.0 versions compared by precedence, and node-semver ranges for INCLUDES / EXCLUDES
+    (rollout-strategies.yaml 2.0.0 matchers.SEMANTIC_VERSION)"""
+
+    def accepts(self, supplied_value: Any) -> bool:
+        return SemVer.parse(_text(_plain(supplied_value))) is not None
+
     def _match(self, supplied_value: Any, attr: RolloutStrategyAttribute) -> bool:
-        supplied = _text(supplied_value)
-        values = [_text(v) for v in _values(attr)]
+        # a supplied value that is not a version never matches, whatever the conditional
+        supplied = SemVer.parse(_text(supplied_value))
+        if supplied is None:
+            return False
+        texts = [_text(v) for v in _values(attr)]
         conditional = attr.conditional
-        compare = lambda v: _compare_versions(supplied, v)
-        if conditional in (Conditional.Equals, Conditional.Includes):
-            return _any(values, lambda v: compare(v) == 0)
-        if conditional in (Conditional.NotEquals, Conditional.Excludes):
-            return _any(values, lambda v: compare(v) != 0)  # any value unequal, as the specification says
+
+        if conditional in (Conditional.Includes, Conditional.Excludes):
+            # values that are not ranges are ignored
+            ranges = [r for r in (SemVerRange.parse(t) for t in texts) if r is not None]
+            included = _any(ranges, lambda r: r.test(supplied))
+            return included if conditional == Conditional.Includes else not included
+
+        # values that are not versions are ignored
+        versions = [v for v in (SemVer.parse(t) for t in texts) if v is not None]
+        if conditional == Conditional.Equals:
+            return _any(versions, lambda v: supplied.compare(v) == 0)
+        if conditional == Conditional.NotEquals:
+            return not _any(versions, lambda v: supplied.compare(v) == 0)
         if conditional == Conditional.Greater:
-            return _any(values, lambda v: compare(v) > 0)
+            return _any(versions, lambda v: supplied.compare(v) > 0)
         if conditional == Conditional.GreaterEquals:
-            return _any(values, lambda v: compare(v) >= 0)
+            return _any(versions, lambda v: supplied.compare(v) >= 0)
         if conditional == Conditional.Less:
-            return _any(values, lambda v: compare(v) < 0)
+            return _any(versions, lambda v: supplied.compare(v) < 0)
         if conditional == Conditional.LessEquals:
-            return _any(values, lambda v: compare(v) <= 0)
-        return False
+            return _any(versions, lambda v: supplied.compare(v) <= 0)
+        return False  # STARTS_WITH, ENDS_WITH and REGEX never match
 
 
-_DATE_ONLY = re.compile(r'\d{4}-\d{2}-\d{2}')
-
-
-# the supplied value as a UTC datetime: a date-only string is UTC, a date-time with an offset is converted to UTC, and
-# one without an offset is local time. None if it can't be parsed
+# the supplied value as a UTC datetime (date_times.parse_instant): ISO-8601 only, and UTC when it has no offset. None if
+# it isn't a date-time
 def _instant(value: Any) -> Optional[datetime.datetime]:
-    if isinstance(value, datetime.datetime):
-        return value.astimezone(datetime.timezone.utc)
-    if isinstance(value, datetime.date):
-        return datetime.datetime(value.year, value.month, value.day, tzinfo=datetime.timezone.utc)
-    if not isinstance(value, str):
-        return None
-    s = value.strip()
-    try:
-        if _DATE_ONLY.fullmatch(s):
-            return datetime.datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc)
-        return datetime.datetime.fromisoformat(s).astimezone(datetime.timezone.utc)
-    except ValueError:
-        return None
+    return parse_instant(value)
 
 
 class DateMatcher(StrategyMatcher):
     FORMAT = '%Y-%m-%d'
 
+    def _value(self, value: Any) -> str:
+        # DATE values are compared as they are: they should already be YYYY-MM-DD
+        return _text(value)
+
+    def accepts(self, supplied_value: Any) -> bool:
+        return _instant(_plain(supplied_value)) is not None
+
     def _match(self, supplied_value: Any, attr: RolloutStrategyAttribute) -> bool:
         instant = _instant(supplied_value)
         if instant is None:
             return False
-        # the values are compared as they are: they should already be in this form
-        return _string_match(instant.strftime(self.FORMAT), attr.conditional, [_text(v) for v in _values(attr)])
+        return _string_match(instant.strftime(self.FORMAT), attr.conditional, [self._value(v) for v in _values(attr)])
 
 
 class DateTimeMatcher(DateMatcher):
     FORMAT = '%Y-%m-%dT%H:%M:%SZ'
 
+    # a value that is an ISO-8601 date-time is normalised as the supplied one is (UTC, to the second), so both sides
+    # are compared to the second; anything else is used as it is
+    def _value(self, value: Any) -> str:
+        instant = parse_instant(value)
+        return _text(value) if instant is None else format_date_time(instant)
 
-def _to_bool(value: Any) -> bool:
-    return value if isinstance(value, bool) else _text(value) == 'true'
+
+# matchers.BOOLEAN to_bool: a boolean, or "true" / "false" in any case with nothing around it; anything else is None
+def _to_bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in ('true', 'false'):
+        return value.lower() == 'true'
+    return None
 
 
 class BooleanMatcher(StrategyMatcher):
+    def accepts(self, supplied_value: Any) -> bool:
+        return _to_bool(_plain(supplied_value)) is not None
+
     def _match(self, supplied_value: Any, attr: RolloutStrategyAttribute) -> bool:
-        values = _values(attr)
-        if not values:
+        supplied = _to_bool(supplied_value)
+        # values that aren't booleans are ignored; with none left nothing matches, NOT_EQUALS included
+        values = [b for b in (_to_bool(v) for v in _values(attr)) if b is not None]
+        if supplied is None or not values:
             return False
         if attr.conditional == Conditional.Equals:
-            return _to_bool(supplied_value) == _to_bool(values[0])
+            return supplied == values[0]
         if attr.conditional == Conditional.NotEquals:
-            return _to_bool(supplied_value) != _to_bool(values[0])
+            return supplied != values[0]
         return False
 
 
@@ -335,6 +452,13 @@ def _block_contains(block, supplied) -> bool:
 
 
 class IPNetworkMatcher(StrategyMatcher):
+    def accepts(self, supplied_value: Any) -> bool:
+        try:
+            _ip_block(_text(_plain(supplied_value)))
+            return True
+        except Exception:  # not an IPv4 address or block, IPv6 included
+            return False
+
     def _match(self, supplied_value: Any, attr: RolloutStrategyAttribute) -> bool:
         supplied = _ip_block(_text(supplied_value))  # a single address, or a block whose addresses must all be in
         contains = lambda v: _block_contains(_ip_block(_text(v)), supplied)
@@ -384,11 +508,14 @@ class ApplyFeature:
     _percentageCalculator: PercentageCalculator
     _matcherRepository: MatcherRepository
 
+    # clock gives the current time (UTC), for a DATE or DATETIME attribute the context doesn't supply. tests can fix it
     def __init__(self, percentage_calculator: Optional[PercentageCalculator] = None,
-                 matcher_repository: Optional[MatcherRepository] = None):
+                 matcher_repository: Optional[MatcherRepository] = None,
+                 clock: Optional[Clock] = None):
         self._percentageCalculator = percentage_calculator if percentage_calculator is not None \
             else Murmur3PercentageCalculator()
         self._matcherRepository = matcher_repository if matcher_repository is not None else MatcherRegistry()
+        self._clock = clock if clock is not None else utc_now
 
     def apply(self, strategies: List[RolloutStrategy], key: str, feature_value_id: str,
               context: ClientContext) -> Applied:
@@ -416,41 +543,72 @@ class ApplyFeature:
 
                 if percentage <= (use_base_percentage + rsi.percentage):
                     if not rsi.has_attributes or self.match_attribute(context, rsi):
-                        return Applied(True, rsi.value)
+                        return Applied(True, rsi.value, rsi.id, True)
 
                 if not rsi.has_attributes:
                     base_percentage[percentage_key] = base_percentage[percentage_key] + rsi.percentage
 
             if rsi.percentage == 0 and rsi.has_attributes and self.match_attribute(context, rsi):
-                return Applied(True, rsi.value)
+                return Applied(True, rsi.value, rsi.id, False)
 
         return Applied(False, None)
 
-    # every attribute must match; an attribute matches if any of the context's values for it does
+    # every attribute must match. an attribute matches if any of the context's values for it does, or for NOT_EQUALS and
+    # EXCLUDES if every one does
     def match_attribute(self, context: ClientContext, rs: RolloutStrategy) -> bool:
         for attr in rs.attributes:
             supplied = context.get_attr_values(attr.field_name)
 
             # an absent date or date-time (or an empty "now") is today / now
             if supplied is None or (len(supplied) == 0 and attr.field_name.lower() == 'now'):
-                now = datetime.datetime.now(datetime.timezone.utc)
-                if attr.field_type == RolloutStrategyFieldType.Date:
-                    supplied = [now.strftime('%Y-%m-%d')]
-                elif attr.field_type == RolloutStrategyFieldType.Datetime:
-                    supplied = [now.isoformat()]
+                current = self._clock()
+                field_type = self._field_type(attr)
+                if field_type == RolloutStrategyFieldType.Date:
+                    supplied = [current.astimezone(datetime.timezone.utc).strftime('%Y-%m-%d')]
+                elif field_type == RolloutStrategyFieldType.Datetime:
+                    supplied = [format_date_time(current)]
 
             if supplied is None:
                 return False
 
-            supplied = [v for v in supplied if v is not None]
+            matcher = self._matcherRepository.find_matcher(attr)
+            # elements that don't convert to the attribute's type are dropped, as if not supplied; with none left the
+            # attribute doesn't match, whatever the conditional (and is not given the date fallback above)
+            supplied = [v for v in supplied if v is not None and self._accepts(matcher, v)]
             if not supplied:
                 return False
 
-            matcher = self._matcherRepository.find_matcher(attr)
-            if not _any(supplied, lambda v: matcher.match(v, attr)):
+            if not self._combine(attr)(matcher.match(v, attr) for v in supplied):
                 return False
 
         return True
+
+    # the attribute's type, or None for one this SDK doesn't know (which never matches)
+    @staticmethod
+    def _field_type(attr: RolloutStrategyAttribute) -> Optional[RolloutStrategyFieldType]:
+        try:
+            return attr.field_type
+        except ValueError:
+            return None
+
+    # a value the matcher can't even check doesn't convert to its type
+    @staticmethod
+    def _accepts(matcher: StrategyMatcher, value: Any) -> bool:
+        try:
+            return matcher.accepts(value)
+        except Exception:
+            log.debug("featurehub context value could not be converted", exc_info=True)
+            return False
+
+    # NOT_EQUALS and EXCLUDES ask that none of the context's values is excluded, so every element must match (each
+    # still judged by the type's own matcher); every other conditional needs one (algorithm.attributes_match.negation)
+    @staticmethod
+    def _combine(attr: RolloutStrategyAttribute):
+        try:
+            conditional = attr.conditional
+        except ValueError:  # a conditional this SDK doesn't know
+            return any
+        return all if conditional in (Conditional.NotEquals, Conditional.Excludes) else any
 
     @staticmethod
     def determine_percentage_key(context: ClientContext, rs: RolloutStrategy) -> str:

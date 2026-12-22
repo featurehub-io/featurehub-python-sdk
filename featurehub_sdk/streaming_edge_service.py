@@ -11,7 +11,7 @@ import time
 
 from featurehub_sdk.client_context import InternalFeatureRepository
 from featurehub_sdk.edge_service import EdgeService, PROTOCOL_SDK_VERSION, _edge_url, _env_number, _env_seconds, \
-    _request_headers
+    _no_retries, _request_headers
 from featurehub_sdk.version import sdk_version
 
 log = logging.getLogger('featurehub_sdk')
@@ -22,6 +22,9 @@ _MIN_RECONNECT_DELAY = 0.1
 # events that show the stream works, so the reconnect delay goes back to the initial one. bye is one: Edge sends it when
 # it closes a connection itself, including a quiet one that delivered nothing else (Last-Event-ID was current)
 _CONNECTION_WORKS_EVENTS = ('ack', 'features', 'feature', 'delete_feature', 'deleteFeature', 'config', 'bye')
+
+# events that carry features, and what their data must be
+_FEATURE_EVENTS = {'features': list, 'feature': dict, 'delete_feature': dict, 'deleteFeature': dict}
 
 # Edge may hold a connection open, sending nothing, for up to this long before its bye
 _QUIET_CONNECTION = 5 * 60.0
@@ -47,8 +50,11 @@ class _StreamingThread(threading.Thread):
 
     # delay (in seconds) before reconnecting after a failure, multiplied on each consecutive failure up to the max.
     # overridden by FEATUREHUB_SSE_INITIAL_RETRY_DELAY, FEATUREHUB_SSE_BACKOFF_MULTIPLIER and
-    # FEATUREHUB_SSE_MAX_RETRY_DELAY
+    # FEATUREHUB_SSE_MAX_RETRY_DELAY. after a response with a status that is retried (a 5xx, 1xx or 3xx: FeatureHub, or
+    # something in front of it, is failing) the delay starts at STATUS_RETRY_DELAY instead, overridden by
+    # FEATUREHUB_SSE_STATUS_RETRY_DELAY, so a failing server isn't hammered
     INITIAL_RETRY_DELAY = 1.0
+    STATUS_RETRY_DELAY = 10.0
     BACKOFF_MULTIPLIER = 2.0
     MAX_RETRY_DELAY = 30.0
     # how long (in seconds) to wait to connect, and for the next data on an open stream, before reconnecting - so a
@@ -77,6 +83,8 @@ class _StreamingThread(threading.Thread):
                                                      self.INITIAL_RETRY_DELAY), _MIN_RECONNECT_DELAY)
         self._max_retry_delay = max(_env_seconds('FEATUREHUB_SSE_MAX_RETRY_DELAY', self.MAX_RETRY_DELAY),
                                     self._initial_retry_delay)
+        self._status_retry_delay = max(_env_seconds('FEATUREHUB_SSE_STATUS_RETRY_DELAY', self.STATUS_RETRY_DELAY),
+                                       _MIN_RECONNECT_DELAY)
         self._backoff_multiplier = _env_number('FEATUREHUB_SSE_BACKOFF_MULTIPLIER', self.BACKOFF_MULTIPLIER)
         if self._backoff_multiplier < 1:  # it must back off, so the delay never shrinks
             log.warning("ignoring FEATUREHUB_SSE_BACKOFF_MULTIPLIER below 1, using %s", self.BACKOFF_MULTIPLIER)
@@ -89,15 +97,31 @@ class _StreamingThread(threading.Thread):
                                         read=read_timeout)
         self._clock = time.monotonic
         self._short_connections = 0
-        self._http = urllib3.PoolManager()
+        self._http = urllib3.PoolManager(retries=_no_retries())
+
+    # the wait before the next attempt, after `failures` consecutive failed ones (1 after a connection that worked):
+    # the base delay grown by the multiplier for each failure after the first, up to the maximum
+    def _retry_delay(self, failures: int, base: float) -> float:
+        try:
+            delay = base * (self._backoff_multiplier ** max(failures - 1, 0))
+        except OverflowError:  # a very long outage: far past the maximum
+            delay = self._max_retry_delay
+        return max(min(delay, self._max_retry_delay), _MIN_RECONNECT_DELAY)
 
     def run(self):
         last_event_id = None
-        retry_delay = self._initial_retry_delay
+        # a change was lost, so no id is kept until a full set has been applied: the next connection must get everything
+        lost_change = False
+        failures = 0  # consecutive failed attempts
+        status_failure = False  # the last failure was a status that is retried (a 5xx, 1xx or 3xx)
         while not self._cancel and not self._stopped and not self._failed:
             resp = None
-            opened = None  # when the event stream opened, if it did
+            opened = False  # the event stream opened
             reset_earned = False
+            retried_status = False
+            # short connections are timed from when the request is sent, not when its response arrives, so a slow
+            # server or proxy doesn't make a long connection look short
+            requested = self._clock()
             try:
                 log.debug("featurehub starting request: %s", self._url)
                 sdk_headers = {'Accept': 'text/event-stream', 'X-SDK': 'Python', 'X-SDK-Version': sdk_version}
@@ -115,12 +139,13 @@ class _StreamingThread(threading.Thread):
                 elif resp.status != 200:
                     # a 5xx, or a 1xx or 3xx (not a valid response to an SSE request) is temporary
                     log.error("featurehub returned unexpected status %s", resp.status)
+                    retried_status = True
                 elif not self._is_event_stream(resp):
                     # e.g. an HTML page from a gateway, proxy or captive portal: a failed connection, not a stream
                     log.error("featurehub returned %s rather than an event stream",
                               resp.headers.get('content-type') or 'no content type')
                 else:
-                    opened = self._clock()
+                    opened = True
                     self._client = sseclient.SSEClient(resp)
                     if self._cancel:  # closed before there was a client for close() to close
                         break
@@ -135,7 +160,7 @@ class _StreamingThread(threading.Thread):
                         # sseclient creates a fresh Event per message with id=None unless the message
                         # carries an id: field, but per the SSE spec the last event id persists until
                         # the server sends a new one (an empty id resets it)
-                        if event.id is not None:
+                        if event.id is not None and not lost_change:
                             last_event_id = event.id
                         log.debug("received data %s: %s", event.event, event.data)
 
@@ -146,9 +171,15 @@ class _StreamingThread(threading.Thread):
                                 log.error("featurehub reported a failure, stopped streaming")
                                 self._fail()
                             elif event.event not in ('ack', 'error'):
-                                self._repository.notify(event.event, self._check_data(event.data))
+                                self._repository.notify(event.event, self._check_data(event.event, event.data))
+                                if event.event == 'features' and lost_change:
+                                    lost_change = False
+                                    last_event_id = event.id
                         except Exception:
                             # a bad event or a failing repository listener shouldn't drop the stream
+                            if event.event in _FEATURE_EVENTS:
+                                lost_change = True
+                                last_event_id = None
                             log.exception("failed to process featurehub %s event", event.event)
 
                         if self._cancel or self._stopped or self._failed:
@@ -172,8 +203,14 @@ class _StreamingThread(threading.Thread):
 
             # however the stream ended (bye, the server closing it, an error), the reset its events earned is made only
             # if it was not a short connection
-            if opened is not None and self._connection_ended(opened) and reset_earned:
-                retry_delay = self._initial_retry_delay
+            if opened and self._connection_ended(requested) and reset_earned:
+                # the count starts again, this connection's end being the first attempt: the client reconnects after
+                # the first-attempt delay
+                failures = 1
+                status_failure = False
+            else:
+                failures += 1
+                status_failure = retried_status
 
             if self._cancel or self._stopped or self._failed:
                 break
@@ -185,15 +222,16 @@ class _StreamingThread(threading.Thread):
                 log.exception("failed to notify featurehub repository of the lost connection")
 
             # always wait before reconnecting so an unreachable server isn't hammered, waking early if cancelled
+            retry_delay = self._retry_delay(failures,
+                                            self._status_retry_delay if status_failure else self._initial_retry_delay)
             log.debug("featurehub reconnecting in %ss", retry_delay)
             self._wakeup.wait(retry_delay)
-            retry_delay = min(retry_delay * self._backoff_multiplier, self._max_retry_delay)
 
-    # whether a connection that opened at `opened` lasted long enough to earn the reset its events asked for. a short
-    # one is a failure whatever it delivered (a cache in front of Edge replaying a closed stream, typically), and after
-    # a few in a row that is logged once, until a connection lasts past the threshold
-    def _connection_ended(self, opened: float) -> bool:
-        if self._clock() - opened >= self.SHORT_CONNECTION_THRESHOLD:
+    # whether a connection whose request was sent at `requested` lasted long enough to earn the reset its events asked
+    # for. a short one is a failure whatever it delivered (a cache in front of Edge replaying a closed stream,
+    # typically), and after a few in a row that is logged once, until a connection lasts past the threshold
+    def _connection_ended(self, requested: float) -> bool:
+        if self._clock() - requested >= self.SHORT_CONNECTION_THRESHOLD:
             self._short_connections = 0
             return True
         self._short_connections += 1
@@ -208,20 +246,31 @@ class _StreamingThread(threading.Thread):
         self._failed = True
         self._repository.notify("failed", None)
 
+    # a 200 with no Content-Type is the stream; only one with another type (an HTML page from a gateway, say) is not
     @staticmethod
     def _is_event_stream(resp) -> bool:
-        content_type = resp.headers.get('content-type') or ''
-        return content_type.split(';')[0].strip().lower() == 'text/event-stream'
+        content_type = (resp.headers.get('content-type') or '').split(';')[0].strip().lower()
+        return content_type in ('', 'text/event-stream')
 
     def _process_config(self, data):
-        payload = json.loads(data)
+        try:
+            payload = json.loads(data)
+        except (TypeError, ValueError):
+            return  # a config that isn't a JSON object is not a stale signal: it is ignored
         # the edge.stale key alone means stale, whatever its value
         if isinstance(payload, dict) and 'edge.stale' in payload:
             log.warning("environment is stale, stopped requesting updates")
             self._stopped = True
             self._repository.mark_environment_stale()
 
-    def _check_data(self, data):
+    # raises ValueError if the event should have features and they can't be read
+    def _check_data(self, event, data):
+        expected = _FEATURE_EVENTS.get(event)
+        if expected is not None:
+            features = json.loads(data)
+            if not isinstance(features, expected):
+                raise ValueError(f"not a JSON {'array' if expected is list else 'object'}: {data!r}")
+            return features
         if data and (data.startswith('{') or data.startswith('[')):
             return json.loads(data)
 
@@ -275,6 +324,9 @@ class StreamingEdgeClient(EdgeService):
         if '*' not in api_keys[0]:
             raise ValueError("streaming is only supported for client evaluated API keys (containing '*'), "
                              "use polling for a server evaluated key")
+        if len(api_keys) > 1:
+            raise ValueError("streaming takes a single API key: use polling for several, as one poll fetches the "
+                             "features of every key")
         self._edge_url = edge_url
         self._api_keys = api_keys
         self._repository = repository
