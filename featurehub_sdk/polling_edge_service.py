@@ -218,7 +218,12 @@ class PollingEdgeService(EdgeService):
         self._wakeup.set()
         if self._worker is None:
             self._worker = threading.Thread(target=self._run, name="polling-featurehub", daemon=True)
-            self._worker.start()
+            try:
+                self._worker.start()
+            except Exception:  # no more threads: forget the request, or later ones would wait for this worker for ever
+                self._worker = None
+                self._requested -= 1
+                raise
         return self._requested
 
     # waits on another thread, so a running event loop isn't blocked. if the wait is cancelled (init() has run out of

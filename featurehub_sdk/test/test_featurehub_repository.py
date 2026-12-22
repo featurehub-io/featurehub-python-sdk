@@ -80,7 +80,7 @@ class FeatureHubRepositoryTest(unittest.TestCase):
         self.assertEqual(feature.get_number, 128)
 
         # now we send through a delete for that feature
-        delete_feature =  {'id': '123', 'key': new_key}
+        delete_feature =  {'id': '1234', 'key': new_key}
         self.repo.notify('delete_feature', delete_feature)
         self.assertEqual(feature.get_version, -1)
 

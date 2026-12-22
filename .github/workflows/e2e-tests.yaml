@@ -1,7 +1,8 @@
 name: e2e-tests
 
 # end to end tests: runs the example app (Dockerfile, example/) against a FeatureHub party server and drives it with
-# the JavaScript SDK's todo-server tests, once streaming and once polling.
+# the JavaScript SDK's todo-server tests: streaming, polling, read-only (features from Redis alone), and with a server
+# evaluated key.
 #
 # It starts on every pull request (and each push to one), but waits for approval before running anything: the job uses
 # the `e2e` environment, whose required reviewers approve it from the pull request's checks or the Actions tab. Waiting
@@ -40,6 +41,8 @@ jobs:
         ports:
           - 8085:8085
           - 8701:8701
+      redis:
+        image: redis:7-alpine
     env:
       FEATUREHUB_BASE_URL: http://partyserver:8085
       FEATUREHUB_EDGE_URL: http://partyserver:8085
@@ -91,8 +94,9 @@ jobs:
           fi
           echo "server.env contents:"
           cat adk-env/server.env
-          # the example uses the client evaluated key
+          # the example uses the client evaluated key, except in the server evaluated run
           grep -v FEATUREHUB_SERVER_API_KEY adk-env/server.env > adk-env/client.env
+          grep -v FEATUREHUB_CLIENT_API_KEY adk-env/server.env > adk-env/server-evaluated.env
 
       - name: Build todo-server image
         run: docker build -t todo-server:e2e .
@@ -107,19 +111,7 @@ jobs:
             todo-server:e2e
 
       - name: Wait for todo-server to be ready
-        run: |
-          echo "Waiting for todo-server on port 8099..."
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:8099/health/readiness > /dev/null 2>&1; then
-              echo "todo-server is ready"
-              exit 0
-            fi
-            echo "  attempt $i/30 - not ready yet, retrying in 2s"
-            sleep 2
-          done
-          echo "todo-server did not become ready in time"
-          docker logs todo-server
-          exit 1
+        run: .github/scripts/wait-for-todo-server.sh todo-server 8099
 
       - name: Run the JavaScript todo-server tests against streaming
         # this step can hang, so force a timeout
@@ -147,19 +139,7 @@ jobs:
             todo-server:e2e
 
       - name: Wait for todo-server to be ready again
-        run: |
-          echo "Waiting for todo-server on port 8099..."
-          for i in $(seq 1 30); do
-            if curl -sf http://localhost:8099/health/readiness > /dev/null 2>&1; then
-              echo "todo-server is ready"
-              exit 0
-            fi
-            echo "  attempt $i/30 - not ready yet, retrying in 2s"
-            sleep 2
-          done
-          echo "todo-server did not become ready in time"
-          docker logs todo-server
-          exit 1
+        run: .github/scripts/wait-for-todo-server.sh todo-server 8099
 
       - name: Run the JavaScript todo-server tests against polling
         # the JavaScript tests read FEATUREHUB_POLLING_INTERVAL in milliseconds, to wait long enough for the todo-server
@@ -176,6 +156,69 @@ jobs:
             ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
             /bin/bash -c "cd examples/todo-server-tests && pnpm run test"
 
+      - name: Run todo-server read-only, with another keeping Redis up to date
+        # todo-writer streams from FeatureHub and writes to Redis. todo-server has no connection: its FeatureHub address
+        # doesn't exist, so it can only pass with what it reads from Redis (every 5 seconds)
+        run: |
+          docker rm -f todo-server
+          docker run -d \
+            --network ${{ job.container.network }} \
+            -e FEATUREHUB_REDIS_URL=redis://redis:6379 \
+            --name todo-writer \
+            -p 8098:8099 \
+            --env-file adk-env/client.env \
+            todo-server:e2e
+          .github/scripts/wait-for-todo-server.sh todo-writer 8098
+          docker run -d \
+            --network ${{ job.container.network }} \
+            --name todo-server \
+            -p 8099:8099 \
+            --env-file adk-env/client.env \
+            -e FEATUREHUB_EDGE_URL=http://nowhere.invalid \
+            -e FEATUREHUB_REDIS_URL=redis://redis:6379 \
+            -e FEATUREHUB_READ_ONLY=true \
+            todo-server:e2e
+          .github/scripts/wait-for-todo-server.sh todo-server 8099
+
+      - name: Run the JavaScript todo-server tests against read-only mode
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            -v $PWD/adk-env:/opt/e2e \
+            -e FEATUREHUB_POLLING_INTERVAL=5000 \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            --env-file adk-env/client.env \
+            --name jsdk-read-only-client \
+            ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
+            /bin/bash -c "cd examples/todo-server-tests && pnpm run test"
+
+      - name: Run todo-server with the server evaluated key
+        # it has to poll. the tests themselves still use the client evaluated key
+        run: |
+          docker rm -f todo-server todo-writer
+          docker run -d \
+            --network ${{ job.container.network }} \
+            -e FEATUREHUB_CONNECT_INTERVAL=5s \
+            --name todo-server \
+            -p 8099:8099 \
+            --env-file adk-env/server-evaluated.env \
+            todo-server:e2e
+          .github/scripts/wait-for-todo-server.sh todo-server 8099
+
+      - name: Run the JavaScript todo-server tests against the server evaluated key
+        timeout-minutes: 10
+        run: |
+          docker run --rm \
+            --network ${{ job.container.network }} \
+            -v $PWD/adk-env:/opt/e2e \
+            -e FEATUREHUB_POLLING_INTERVAL=5000 \
+            -e APP_SERVER_URL=http://todo-server:8099 \
+            --env-file adk-env/client.env \
+            --name jsdk-server-eval-client \
+            ghcr.io/featurehub-io/featurehub-javascript-sdk:main \
+            /bin/bash -c "cd examples/todo-server-tests && pnpm run test"
+
       - name: Print logs on failure
         if: failure()
         run: |
@@ -183,7 +226,9 @@ jobs:
           docker logs ${{ job.services.partyserver.id }} 2>/dev/null || true
           echo "=== todo-server logs ==="
           docker logs todo-server 2>/dev/null || true
+          echo "=== todo-writer logs (the read-only run) ==="
+          docker logs todo-writer 2>/dev/null || true
 
       - name: Tear down
         if: always()
-        run: docker rm -f todo-server featurehub-setup jsdk-sse-client jsdk-poll-client 2>/dev/null || true
+        run: docker rm -f todo-server todo-writer featurehub-setup jsdk-sse-client jsdk-poll-client jsdk-read-only-client jsdk-server-eval-client 2>/dev/null || true

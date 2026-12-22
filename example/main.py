@@ -15,6 +15,7 @@ from flask_cors import CORS
 from featurehub_sdk.client_context import ClientContext
 from featurehub_sdk.version import sdk_version
 from featurehub_sdk.featurehub_config import FeatureHubConfig
+from featurehub_sdk.redis_store import RedisFeatureStore
 from featurehub_sdk.snapshot_server import FeatureSnapshotServer
 
 # GET /features re-serves this server's features to its own clients (feature snapshots). A request with no query
@@ -42,6 +43,36 @@ class Todo:
                 'title': self.title,
                 'resolved': self.resolved}
 
+# this server's FeatureHub configuration, from the environment:
+# - FEATUREHUB_CLIENT_API_KEY, or else FEATUREHUB_SERVER_API_KEY, which has to poll (FEATUREHUB_CONNECT_INTERVAL). all the
+#   users share a server evaluated key's one context, so it is only safe here with one request at a time
+# - FEATUREHUB_REDIS_URL shares the features with other processes through Redis. with FEATUREHUB_READ_ONLY=true they come
+#   from Redis alone, and another process has to keep it up to date
+def featurehub_config() -> FeatureHubConfig:
+    edge_url = os.environ.get("FEATUREHUB_EDGE_URL") or "http://localhost:8085"
+    api_key = os.environ.get("FEATUREHUB_CLIENT_API_KEY") or os.environ.get("FEATUREHUB_SERVER_API_KEY") or \
+        "default/845717ab-357e-4ce6-953c-2cb139974f2d/Zmv6OWy9K76IqnfeglTwSJoHbAAqhf*rjXljuNvAtoPVM4tpPIn"
+    redis_url = os.environ.get("FEATUREHUB_REDIS_URL")
+
+    if os.environ.get("FEATUREHUB_READ_ONLY", "").strip().lower() == "true":
+        if not redis_url:
+            raise ValueError("FEATUREHUB_READ_ONLY needs FEATUREHUB_REDIS_URL, as the features come from Redis alone")
+        print("reading features from redis, with no connection to featurehub")
+        return FeatureHubConfig.read_only(RedisFeatureStore(url=redis_url), api_key)
+
+    fh_config = FeatureHubConfig(edge_url, [api_key])
+    if redis_url:
+        print("sharing features through redis")
+        fh_config.add_store(RedisFeatureStore(url=redis_url))
+
+    # streams by default; the SDK polls instead if FEATUREHUB_CONNECT_INTERVAL is set (a number and a unit, such as
+    # 30s: 0 to poll once, otherwise at least 5s), passively with FEATUREHUB_CONNECT_TYPE=passive. to
+    # choose polling in code, call fh_config.use_polling_edge_service(interval)
+    if os.environ.get("FEATUREHUB_CONNECT_INTERVAL"):
+        print(f"polling featurehub, interval {os.environ.get('FEATUREHUB_CONNECT_INTERVAL')}"
+              f"{' (passive)' if os.environ.get('FEATUREHUB_CONNECT_TYPE', '').strip().lower() == 'passive' else ''}")
+    return fh_config
+
 def create_app(config=None):
     logging.config.fileConfig('logging.conf')
 
@@ -56,18 +87,7 @@ def create_app(config=None):
     CORS(app)
 
     print(f"Using featurehub version {sdk_version}")
-    # Create FeatureHub configuration
-    edge_url = os.environ.get("FEATUREHUB_EDGE_URL", "http://localhost:8085") # cnf.edge_url
-    client_eval_key = os.environ.get("FEATUREHUB_CLIENT_API_KEY", "default/845717ab-357e-4ce6-953c-2cb139974f2d/Zmv6OWy9K76IqnfeglTwSJoHbAAqhf*rjXljuNvAtoPVM4tpPIn")  # cnf.client_eval_key
-
-    fh_config = FeatureHubConfig(edge_url, [client_eval_key])
-
-    # streams by default; the SDK polls instead if FEATUREHUB_CONNECT_INTERVAL is set (a number and a unit, such as
-    # 30s: 0 to poll once, otherwise at least 5s), passively with FEATUREHUB_CONNECT_TYPE=passive. to
-    # choose polling in code, call fh_config.use_polling_edge_service(interval)
-    if os.environ.get("FEATUREHUB_CONNECT_INTERVAL"):
-        print(f"polling featurehub, interval {os.environ.get('FEATUREHUB_CONNECT_INTERVAL')}"
-              f"{' (passive)' if os.environ.get('FEATUREHUB_CONNECT_TYPE', '').strip().lower() == 'passive' else ''}")
+    fh_config = featurehub_config()
 
     print("starting featurehub")
     asyncio.run(fh_config.init())
@@ -91,13 +111,15 @@ def create_app(config=None):
             return "hello world"
 
 
-    snapshots = FeatureSnapshotServer(fh_config,
-                                      include_strategies_without_context=SERVE_STRATEGIES_WITHOUT_CONTEXT)
+    # not with a server evaluated key: every client would get the values for this server's own context
+    if fh_config.client_evaluated():
+        snapshots = FeatureSnapshotServer(fh_config,
+                                          include_strategies_without_context=SERVE_STRATEGIES_WITHOUT_CONTEXT)
 
-    @app.route("/features")
-    def features():
-        answer = snapshots.handle(request.query_string, request.headers.get("If-None-Match"))
-        return Response(answer.body, status=answer.status, headers=answer.headers)
+        @app.route("/features")
+        def features():
+            answer = snapshots.handle(request.query_string, request.headers.get("If-None-Match"))
+            return Response(answer.body, status=answer.status, headers=answer.headers)
 
     @app.route("/foo/<someId>")
     def foo_url_arg(someId):

@@ -37,6 +37,7 @@ class _StreamingThread(threading.Thread):
     _cancel: bool
     _http: urllib3.PoolManager
     _client: Optional[sseclient.SSEClient] = None
+    _response: Optional[urllib3.BaseHTTPResponse] = None
     _repository: InternalFeatureRepository
     _stopped: bool
     _failed: bool
@@ -146,6 +147,7 @@ class _StreamingThread(threading.Thread):
                               resp.headers.get('content-type') or 'no content type')
                 else:
                     opened = True
+                    self._response = resp
                     self._client = sseclient.SSEClient(resp)
                     if self._cancel:  # closed before there was a client for close() to close
                         break
@@ -194,7 +196,7 @@ class _StreamingThread(threading.Thread):
                 if not self._cancel:
                     log.exception("unexpected failure streaming from featurehub")
             finally:
-                self._client = None  # so close() can't close a stream from an earlier connection
+                self._client = self._response = None  # so close() can't close a stream from an earlier connection
                 # with preload_content=False the connection only goes back to the pool once released. it is closed
                 # first, as a stream that was cancelled or failed may still have unread data on it
                 if resp is not None:
@@ -300,7 +302,16 @@ class _StreamingThread(threading.Thread):
     def close(self):
         self._cancel = True
         self._wakeup.set()
-        client = self._client  # read once, as the streaming thread clears it when a connection ends
+        # read once, as the streaming thread clears them when a connection ends
+        client, response = self._client, self._response
+        if response is not None:
+            try:
+                # wakes the streaming thread, which then closes the connection. closing it here would wait for the read
+                # in progress, and a quiet stream may have nothing to read for minutes
+                response.shutdown()
+                return
+            except Exception:  # it has just ended
+                log.debug("could not interrupt the featurehub stream", exc_info=True)
         if client:
             client.close()
 
@@ -332,10 +343,17 @@ class StreamingEdgeClient(EdgeService):
         self._repository = repository
         self._headers = headers
         self._streaming_thread = _StreamingThread(edge_url, api_keys, repository, headers)
+        # several threads may start it at once, and only one of them may open a stream
+        self._lock = threading.Lock()
 
         self._client_evaluated = True
 
     async def poll(self):
+        with self._lock:
+            self._start()
+
+    # must be called holding self._lock
+    def _start(self):
         thread = self._streaming_thread
         # streaming stopped by a rejected key (4xx), a failure or a stale environment stays stopped
         if thread.stopped or thread.failed:
@@ -350,8 +368,10 @@ class StreamingEdgeClient(EdgeService):
         thread.start()
 
     def close(self):
-        if self._streaming_thread.is_alive():
-            self._streaming_thread.close()
+        with self._lock:
+            thread = self._streaming_thread
+        if thread.is_alive():
+            thread.close()
 
     def client_evaluated(self):
         return self._client_evaluated

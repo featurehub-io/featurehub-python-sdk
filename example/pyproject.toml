@@ -8,7 +8,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "featurehub-sdk",
+    "featurehub-sdk[redis]",
     "flask-cors>=5.0.0",
     "flask[async]>=3.1.0",
 ]

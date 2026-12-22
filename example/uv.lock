@@ -34,14 +34,14 @@ name = "example"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "featurehub-sdk" },
+    { name = "featurehub-sdk", extra = ["redis"] },
     { name = "flask", extra = ["async"] },
     { name = "flask-cors" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "featurehub-sdk", editable = "../" },
+    { name = "featurehub-sdk", extras = ["redis"], editable = "../" },
     { name = "flask", extras = ["async"], specifier = ">=3.1.0" },
     { name = "flask-cors", specifier = ">=5.0.0" },
 ]
@@ -56,11 +56,26 @@ dependencies = [
     { name = "urllib3" },
 ]
 
+[package.optional-dependencies]
+redis = [
+    { name = "redis" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "murmurhash2", specifier = "==0.2.*" },
+    { name = "pyyaml", marker = "extra == 'yaml'", specifier = "==6.*" },
+    { name = "redis", marker = "extra == 'redis'", specifier = "==6.*" },
     { name = "sseclient-py", specifier = "==1.9.*" },
     { name = "urllib3", specifier = "==2.8.*" },
+]
+provides-extras = ["yaml", "redis"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "fakeredis", specifier = "==2.*" },
+    { name = "pyyaml", specifier = "==6.*" },
+    { name = "redis", specifier = "==6.*" },
 ]
 
 [[package]]
@@ -218,6 +233,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/92/c5/163f313b1c7b58ef7438f1de39dc034d09aaa592f6833dc3115361b08f42/murmurhash2-0.2.10-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:55ab1b9d2626cb06ebd14f0de0c36bb88b76089561694a9fe60e54e2be5bb282", size = 1119362, upload-time = "2022-02-12T15:02:52.676Z" },
     { url = "https://files.pythonhosted.org/packages/b3/5a/670a640f9726f3a777507fbc79b3f46bf963c92f5967804cd40bbb7608d6/murmurhash2-0.2.10-cp36-abi3-win32.whl", hash = "sha256:4dc10ef47f37af89fe8b179beac8d3a7d1873214540df61721abd0701a6fa7a7", size = 101926, upload-time = "2022-02-12T15:02:53.871Z" },
     { url = "https://files.pythonhosted.org/packages/ae/9b/39220956c41e686dc5c2d5863677bdbbd5a8c6277a316a475cf65569b67c/murmurhash2-0.2.10-cp36-abi3-win_amd64.whl", hash = "sha256:2d473f7e18965b3a7f31ed6a13f330cc7a4889672b381a40427153f0166cf3cc", size = 105641, upload-time = "2022-02-12T15:02:55.045Z" },
+]
+
+[[package]]
+name = "redis"
+version = "6.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/d6/e8b92798a5bd67d659d51a18170e91c16ac3b59738d91894651ee255ed49/redis-6.4.0.tar.gz", hash = "sha256:b01bc7282b8444e28ec36b261df5375183bb47a07eb9c603f284e89cbc5ef010", size = 4647399, upload-time = "2025-08-07T08:10:11.441Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e8/02/89e2ed7e85db6c93dfa9e8f691c5087df4e3551ab39081a4d7c6d1f90e05/redis-6.4.0-py3-none-any.whl", hash = "sha256:f0544fa9604264e9464cdf4814e7d4830f74b165d52f2a330a760a88dd248b7f", size = 279847, upload-time = "2025-08-07T08:10:09.84Z" },
 ]
 
 [[package]]

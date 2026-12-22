@@ -329,10 +329,21 @@ class FeatureHubRepository(InternalFeatureRepository):
     def _delete_feature(self, data: dict):
         if not isinstance(data, dict):
             return
-        feat = self.features.get(data.get('key'))
-        if feat and feat.exists:
+        feat = self.__deleted(data)
+        if feat:
             feat.set_feature_state(None)
             self._changes.append((feat.key, True))
+
+    # the feature held that a delete is for: the one with its id, or its key if either has no id. the same key with
+    # another id is a feature made again since, which a late delete of the old one must not remove
+    # (featurehub-protocol.yaml repository.notifications.deleteFeature.which)
+    def __deleted(self, data: dict) -> Optional[FeatureStateHolder]:
+        feat = self.features.get(data.get('key'))
+        if feat and feat.exists and not _another_feature(feat.internal_feature_state, data):
+            return feat
+        if data.get('id') is None:
+            return None
+        return next((h for h in list(self.features.values()) if h.exists and h.id == data['id']), None)
 
     def __update_features(self, data: List[dict], replaces: Replaces):
         keys = set()
@@ -370,14 +381,16 @@ class FeatureHubRepository(InternalFeatureRepository):
             held_version = held.get('version')
             if held_version > feature_state['version'] and not replaces(held, feature_state):
                 return True
+            # l is optional: absent or null is false
+            lock_changed = bool(held.get('l')) != bool(feature_state.get('l'))
             # the same version is only replaced if something that matters differs: a server evaluated feature
             # changes its value without a version change when the context changes
             if held_version == feature_state['version'] and \
-                    all(held.get(f) == feature_state.get(f) for f in ('value', 'v', 'id', 'type')):
+                    all(held.get(f) == feature_state.get(f) for f in ('value', 'v', 'id', 'type')) and \
+                    not lock_changed:
                 return True
-            # l is optional: absent or null is false
-            value_changed = any(held.get(f) != feature_state.get(f) for f in ('value', 'strategies')) or \
-                bool(held.get('l')) != bool(feature_state.get('l'))
+            value_changed = lock_changed or \
+                any(held.get(f) != feature_state.get(f) for f in ('value', 'strategies'))
             if value_changed or any(held.get(f) != feature_state.get(f) for f in ('version', 'v', 'id', 'type')):
                 self._changes.append((key, value_changed))
 

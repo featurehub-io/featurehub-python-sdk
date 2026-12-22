@@ -163,6 +163,22 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
+        - aligned with featurehub-protocol.yaml 1.7.0, feature-store.yaml 1.5.1 and rollout-strategies.yaml 2.1.1:
+            - `init(wait_for_ready=...)` no longer closes the config when the features don't arrive in time: it still
+              raises `FeatureHubNotReadyError`, but the connection and the stores go on trying, so an outage at start-up
+              is recovered from. Call `close()` to give up. It is closed if the key is rejected or the connection can't
+              be started
+            - a delete is of the feature with its id, so a late one doesn't remove a feature made since with the same key
+            - an IP address or block that isn't valid (IPv6 included) among a strategy's values doesn't stop EQUALS and
+              INCLUDES matching the others, whatever their order, nor does an invalid pattern with REGEX
+            - an edge service whose `refresh_if_stale()` raises no longer makes reading a feature raise: it is logged,
+              and the features held are used
+            - a feature whose lock changes with no new version is updated (it was ignored)
+            - several threads calling `init()` at once make one connection, and attach each store once
+            - once `config.close()` has been called nothing connects again: not a context being built (contexts made
+              before it included), nor a feature being read. Only calling `init()` again does
+        - closing a config whose stream was quiet waited for FeatureHub to send something, which could take minutes: it
+          returns at once
         - creating a feature holder (`repository.feature(key)`) while a full set of features is applied on another
           thread no longer fails
         - aligned with featurehub-protocol.yaml 1.2.0, feature-snapshot-protocol.yaml 2.0.0 and

@@ -6,6 +6,7 @@ import logging
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncio
+import threading
 import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
@@ -102,7 +103,8 @@ class FeatureHubNotReadyError(Exception):
         self.readiness = readiness
 
 
-# a read-only config has no connection: its features come from its store (feature-store.yaml read_only)
+# a read-only config has no connection (its features come from its store: feature-store.yaml read_only), nor does a
+# closed one
 class _NoEdgeService(EdgeService):
     def client_evaluated(self):
         return True
@@ -169,10 +171,14 @@ class FeatureHubConfig:
 
         # this is the function we use to create our edge service if no other is specified
         self._edge_service_provider = edge_provider if edge_provider else self._create_default_provider
-        self._edge_service = None
 
     def _setup(self, repository: Optional[InternalFeatureRepository], headers: Optional[Dict[str, str]] = None):
         self._edge_service = None
+        # guards the edge service, the stores attached and whether the config is closed, so that threads starting it at
+        # once make one connection, and nothing makes one after close() (featurehub-protocol.yaml
+        # transport.one_connection)
+        self._lock = threading.RLock()
+        self._closed = False
         self._headers = dict(headers) if headers else {}
         self._repository = repository if repository is not None else FeatureHubRepository()
         self._stores: List[FeatureStore] = []
@@ -287,24 +293,31 @@ class FeatureHubConfig:
 
     # attaches the stores, then starts getting features. with polling it waits for the first request; streaming
     # returns once the stream has been started. with wait_for_ready (seconds) it then waits until features have
-    # arrived, for up to that long, and raises FeatureHubNotReadyError (after closing the config) if they haven't, or
-    # if FeatureHub rejected the API key first. features that came just before the connection stopped for good (a 236,
-    # or a rejection after them) count as arrived; a context change still in progress does not.
-    # a read-only config is not closed when it isn't ready in time: it keeps looking in its store, so it becomes ready
-    # when there are features there
+    # arrived, for up to that long, and raises FeatureHubNotReadyError if they haven't, or if FeatureHub rejected the API
+    # key first. features that came just before the connection stopped for good (a 236, or a rejection after them) count
+    # as arrived; a context change still in progress does not.
+    # a config that isn't ready in time is not closed: its connection and stores go on trying, so it becomes ready when
+    # features arrive (featurehub-protocol.yaml providers.initialisation.after_a_timeout). call close() to give up. one
+    # whose key was rejected, or whose connection could not be started, is closed.
+    # calling it again after close() starts again: nothing else does
     async def init(self, wait_for_ready: Optional[float] = None) -> FeatureHubConfig:
         log.info("Init request made")
         # ensure the repository exists
         self.repository()
 
+        with self._lock:
+            self._closed = False
         target = self._store_target()
         for store in self._ordered_stores():
-            if any(store is s for s in self._attached_stores):  # init() was called before
-                continue
+            with self._lock:
+                if any(store is s for s in self._attached_stores):  # init() was called before, or by another thread
+                    continue
+                self._attached_stores.append(store)
             try:
                 await store.attach(target)
-                self._attached_stores.append(store)
             except Exception:
+                with self._lock:
+                    self._attached_stores = [s for s in self._attached_stores if s is not store]
                 log.exception("failed to attach feature store %s, carrying on without it", type(store).__name__)
 
         # the time includes starting: a server that accepts the first request and never answers can't hold it up
@@ -316,21 +329,20 @@ class FeatureHubConfig:
         try:
             await self._start(remaining())
         except Exception:
-            self._close_stores()
+            self.close()
             raise
 
         if wait_for_ready is not None:
             readiness = await asyncio.to_thread(self._wait_for_ready, remaining())
             stopped = self._repository.connection_failed or self._repository.environment_stale
             if readiness != Readiness.Ready and not (readiness == Readiness.Stale and stopped):
-                if not self.is_read_only:
-                    self.close()
                 if readiness == Readiness.Failed:
+                    self.close()
                     raise FeatureHubNotReadyError("FeatureHub rejected the connection before any features arrived",
                                                   readiness)
                 raise FeatureHubNotReadyError(
                     f"no features were found in the store within {wait_for_ready}s, still looking" if self.is_read_only
-                    else f"FeatureHub did not become ready within {wait_for_ready}s", readiness)
+                    else f"FeatureHub did not become ready within {wait_for_ready}s, still trying", readiness)
 
         return self
 
@@ -343,6 +355,10 @@ class FeatureHubConfig:
         except TimeoutError:
             if not limit.expired():  # the edge service's own
                 raise
+        finally:
+            # closed meanwhile, and poll() may have started it again
+            if self._edge_service is not edge and not isinstance(edge, _NoEdgeService):
+                edge.close()
 
     def _wait_for_ready(self, timeout: float) -> Readiness:
         wait = getattr(self._repository, 'wait_for_ready', None)
@@ -369,11 +385,19 @@ class FeatureHubConfig:
         return self.edge_service_provider()(self._repository, self._api_keys, self._edge_url)
 
     # checks to see if we already have an edge service, and if we don't, ask the provider to create
-    # one for us
+    # one for us. once the config is closed it is one that never connects, until init() is called again
     def get_or_create_edge_service(self) -> EdgeService:
-        if self._edge_service is None:
-            self._edge_service = self._create_edge_service()
-        return self._edge_service
+        with self._lock:
+            if self._closed:
+                return _NoEdgeService()
+            if self._edge_service is None:
+                self._edge_service = self._create_edge_service()
+            return self._edge_service
+
+    # what contexts fetch with: None once the config is closed
+    def _current_edge_service(self) -> Optional[EdgeService]:
+        with self._lock:
+            return None if self._closed else self.get_or_create_edge_service()
 
     # this returns a function pointer that we call to get the actual edge service instance
     # it allows people to replace the way we create the edge service with a method of their own, e.g. with
@@ -390,12 +414,12 @@ class FeatureHubConfig:
             log.warning("a read-only config makes no connection: the edge service provider is ignored")
             return self._edge_service_provider
 
-        self._edge_service_provider = edge_provider
-
-        # they have changed the provider, so make sure its closed and
-        if self._edge_service:
-            self._edge_service.close()
-            self._edge_service = None
+        # they have changed the provider, so close the edge service made by the last one
+        with self._lock:
+            self._edge_service_provider = edge_provider
+            edge, self._edge_service = self._edge_service, None
+        if edge is not None:
+            edge.close()
 
         return self._edge_service_provider
 
@@ -476,20 +500,25 @@ class FeatureHubConfig:
         repository = self.repository()
         edge_service = self.get_or_create_edge_service()
 
-        return ClientEvalFeatureContext(repository, edge_service) \
+        return ClientEvalFeatureContext(repository, edge_service, self._current_edge_service) \
             if self._client_eval else \
-            ServerEvalFeatureContext(repository, edge_service)
+            ServerEvalFeatureContext(repository, edge_service, self._current_edge_service)
 
     def _close_stores(self):
-        self._attached_stores = []
+        with self._lock:
+            self._attached_stores = []
         for store in self._ordered_stores():
             try:
                 store.close()
             except Exception:
                 log.exception("failed to close feature store %s", type(store).__name__)
 
+    # stops getting features and closes the stores. the last features can still be read, but nothing connects again (not a
+    # read, nor building a context) unless init() is called
     def close(self):
-        if self._edge_service is not None:
-            self._edge_service.close()
-            self._edge_service = None
+        with self._lock:
+            self._closed = True
+            edge, self._edge_service = self._edge_service, None
+        if edge is not None:
+            edge.close()
         self._close_stores()

@@ -282,9 +282,13 @@ Check for FeatureHub Repository readiness:
   supplies features later they are used, but `is_ready()` stays false
 
 `init()` waits for the first poll when polling, but returns as soon as a stream has been started. To wait until the
-features have arrived, give it the longest time to wait, in seconds (the first poll included). If they haven't arrived by then, or FeatureHub
-rejects the API key first, it closes the config and raises `FeatureHubNotReadyError` (whose `readiness` says which).
-Features that arrive just before FeatureHub stops sending updates (a stale environment) count as arrived:
+features have arrived, give it the longest time to wait, in seconds (the first poll included). If they haven't arrived by
+then, or FeatureHub rejects the API key first, it raises `FeatureHubNotReadyError` (whose `readiness` says which).
+Features that arrive just before FeatureHub stops sending updates (a stale environment) count as arrived.
+
+If the features just haven't arrived in time (`Readiness.NotReady`), the config keeps trying: you can carry on, and it
+becomes ready when they arrive. With passive polling it only asks again when a feature is read. Call `config.close()` if
+you want to give up instead. If the API key was rejected (`Readiness.Failed`), the config has been closed:
 
 ```python3
 from featurehub_sdk.featurehub_config import FeatureHubNotReadyError
@@ -294,6 +298,11 @@ try:
 except FeatureHubNotReadyError as e:
     print(f"no features: {e} ({e.readiness})")
 ```
+
+Call `config.close()` when you have finished with the config: it stops the connection and closes any feature stores. The
+last features can still be read, but reading them or building a context doesn't connect again. To start again, call
+`init()`: it makes one new connection, and contexts you already have use it. A closed Redis store can't be used again, so
+if the config has one (a read-only config always does), create a new config and store instead.
 
 You can also listen for these changes. Each register call returns a function that removes the listener. Listeners are
 called on the thread that delivered the change (usually the SDK's polling or streaming thread), so they should return

@@ -5,6 +5,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Callable, Optional, Any, Dict, List
 import json
+import logging
 import math
 import urllib.parse
 import asyncio
@@ -15,6 +16,8 @@ from featurehub_sdk.interceptors import InterceptorValue
 from featurehub_sdk.strategy_attribute_country_name import StrategyAttributeCountryName
 from featurehub_sdk.strategy_attribute_device_name import StrategyAttributeDeviceName
 from featurehub_sdk.strategy_attribute_platform_name import StrategyAttributePlatformName
+
+log = logging.getLogger('featurehub_sdk')
 
 
 class FeatureState:
@@ -393,15 +396,46 @@ class ClientContext:
         pass
 
 
+# gives a context its config's edge service as it is now, or None once the config is closed
+CurrentEdge = Callable[[], Optional[EdgeService]]
+
+
+# passive polling: a refresh that fails, a custom edge service's included, never fails the read that asked for it
+# (featurehub-protocol.yaml polling_transport.failed_refresh)
+def _refresh_if_stale(edge: EdgeService, current_edge: Optional[CurrentEdge]):
+    try:
+        if current_edge is not None:
+            edge = current_edge()
+        if edge is not None:  # it is None once the config is closed
+            edge.refresh_if_stale()
+    except Exception:
+        log.warning("failed to refresh featurehub features, using the ones held", exc_info=True)
+
+
+# closes an edge service whose config was closed while something was starting it, as that may have started it again
+def _close_if_replaced(edge: EdgeService, current_edge: Optional[CurrentEdge]):
+    if current_edge is not None and current_edge() is not edge:
+        edge.close()
+
+
 class ClientEvalFeatureContext(ClientContext):
     _edge: EdgeService
 
-    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService):
+    # with current_edge (every context a config makes has it), nothing is fetched once the config is closed
+    # (featurehub-protocol.yaml transport.one_connection), and a config started again is used from then on
+    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService,
+                 current_edge: Optional[CurrentEdge] = None):
         super().__init__(repo)
         self._edge = edge
+        self._get_edge = current_edge
 
     async def build(self) -> ClientContext:
-        await self._edge.poll()
+        edge = self._edge if self._get_edge is None else self._get_edge()
+        if edge is not None:
+            try:
+                await edge.poll()
+            finally:
+                _close_if_replaced(edge, self._get_edge)
         return self
 
     def build_sync(self) -> ClientContext:
@@ -410,7 +444,7 @@ class ClientEvalFeatureContext(ClientContext):
         return self
 
     def feature(self, name: str) -> FeatureState:
-        self._edge.refresh_if_stale()
+        _refresh_if_stale(self._edge, self._get_edge)
         return self._repository.feature(name).with_context(self)
 
 
@@ -518,22 +552,31 @@ class ServerEvalFeatureContext(ClientContext):
     # one with other attributes changes the features every other one reads. see the README
     _current_edge: Optional[EdgeService]
 
-    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService):
+    # current_edge is as ClientEvalFeatureContext's
+    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService,
+                 current_edge: Optional[CurrentEdge] = None):
         super().__init__(repo)
         self._current_edge = edge
+        self._get_edge = current_edge
 
     async def build(self) -> ClientContext:
         new_header = x_featurehub_header(self._attributes)
         # compared with the context the edge service has, not one this object last sent: another context may have
         # changed it since, and then these attributes have to be fetched again
-        current = self._current_edge.context_header
+        edge = self._current_edge if self._get_edge is None else self._get_edge()
+        if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
+            return self
+        current = edge.context_header
 
-        if new_header == (current or ''):
-            await self._current_edge.same_context()  # its features may still be on their way, or have failed to come
-        else:
-            self._current_edge.context_header = new_header
-            self._repository.not_ready()
-            await self._current_edge.context_change(new_header, wire_attributes(self._attributes))
+        try:
+            if new_header == (current or ''):
+                await edge.same_context()  # its features may still be on their way, or have failed to come
+            else:
+                edge.context_header = new_header
+                self._repository.not_ready()
+                await edge.context_change(new_header, wire_attributes(self._attributes))
+        finally:
+            _close_if_replaced(edge, self._get_edge)
 
         return self
 
@@ -542,6 +585,6 @@ class ServerEvalFeatureContext(ClientContext):
         return self
 
     def feature(self, name: str) -> FeatureState:
-        self._current_edge.refresh_if_stale()
+        _refresh_if_stale(self._current_edge, self._get_edge)
         return super().feature(name)
 

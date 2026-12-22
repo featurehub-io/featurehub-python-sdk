@@ -58,6 +58,17 @@ def _any(values: Iterable[Any], test: Callable[[Any], bool]) -> bool:
     return False
 
 
+# as _any, for values that may be invalid (a pattern, an address or a block): one that is doesn't match, and doesn't stop
+# the others from matching, whatever their order
+def _any_valid(values: Iterable[Any], test: Callable[[Any], bool]) -> bool:
+    def valid_and_matches(v):
+        try:
+            return test(v)
+        except Exception:
+            return False
+    return _any(values, valid_and_matches)
+
+
 def _utf16(s: str) -> bytes:
     # strings are ordered by UTF-16 code unit, as in the other SDKs
     return s.encode('utf-16-be', 'surrogatepass')
@@ -115,7 +126,7 @@ def _string_match(supplied: str, conditional: Conditional, values: List[str]) ->
     if conditional == Conditional.Excludes:
         return not _any(values, lambda v: v in supplied)
     if conditional == Conditional.Regex:
-        return _any(values, lambda v: _regex(v).search(supplied) is not None)
+        return _any_valid(values, lambda v: _regex(v).search(supplied) is not None)
     s = _utf16(supplied)
     if conditional == Conditional.Greater:
         return _any(values, lambda v: s > _utf16(v))
@@ -463,8 +474,10 @@ class IPNetworkMatcher(StrategyMatcher):
         supplied = _ip_block(_text(supplied_value))  # a single address, or a block whose addresses must all be in
         contains = lambda v: _block_contains(_ip_block(_text(v)), supplied)
         if attr.conditional in (Conditional.Equals, Conditional.Includes):
-            return _any(_values(attr), contains)
+            return _any_valid(_values(attr), contains)
         if attr.conditional in (Conditional.NotEquals, Conditional.Excludes):
+            # an invalid block raises, so nothing matches: an address can't be said to be outside a block that can't be
+            # read (rollout-strategies.yaml matchers.IP_ADDRESS.invalid)
             return not _any(_values(attr), contains)
         return False
 

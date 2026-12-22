@@ -122,7 +122,7 @@ class WaitForReadyTest(TestCase):
         with self.assertRaises(FeatureHubNotReadyError) as raised:
             asyncio.run(config.init(wait_for_ready=0.05))
         self.assertEqual(raised.exception.readiness, Readiness.NotReady)
-        edge.close.assert_called_once_with()
+        edge.close.assert_not_called()  # it goes on trying (test_protocol_1_7.py)
 
         config, repo, edge = self._config(lambda: repo.notify('failed', None))
         with self.assertRaises(FeatureHubNotReadyError) as raised:
