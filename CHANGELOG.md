@@ -194,7 +194,11 @@
             - `"features": false` (or 0, "" or {}) from FeatureHub no longer removes every feature, a snapshot that
               can't be loaded changes nothing and is asked for again, and a feature whose strategies or version are
               unusable is skipped without affecting the others
-            - polling, snapshot and feature update timeouts are for the whole response, not each part of it
+            - polling, snapshot and feature update timeouts are for the whole response, headers included, not each part of
+              it
+            - an event stream that isn't sent in chunks (through an HTTP/1.0 proxy, say) is read as it arrives
+            - a slow YAML file doesn't hold up `init()` past its timeout, `init()` asks again with passive polling and an
+              interval of 0, and a store attached again as the config is still closing isn't closed by that
             - the Redis store no longer remembers an old SHA for newer features, nor loses a single update that came
               before the first full set
             - small numbers in a context are written as the other SDKs do (0.000001, not 1e-06); years before 1000 have

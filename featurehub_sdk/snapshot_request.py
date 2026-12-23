@@ -5,7 +5,7 @@ from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 import urllib3
 
-from featurehub_sdk.edge_service import _env_seconds, _no_retries, _request_headers, _request_within
+from featurehub_sdk.edge_service import _env_seconds, _no_retries, _pool_manager, _request_headers, _request_within
 from featurehub_sdk.feature_snapshot import FeatureSnapshot, FeatureSnapshotFormatError, etag_for
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult
 
@@ -51,7 +51,7 @@ class SnapshotRequest:
         self._etag: Optional[str] = None
         self._etag_url: Optional[str] = None
         self._timeout = _env_seconds('FEATUREHUB_POLLING_REQ_TIMEOUT', self.TIMEOUT)
-        self._http = urllib3.PoolManager(retries=_no_retries())
+        self._http = _pool_manager(retries=_no_retries())
 
     def url(self, sha_context: str = "0") -> str:
         with self._lock:

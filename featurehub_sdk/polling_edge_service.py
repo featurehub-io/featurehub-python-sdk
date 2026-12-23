@@ -294,13 +294,15 @@ class PollingEdgeService(EdgeService):
             request = self._poll()
         await self._fetched(request)  # None if the environment is stale, so the server told us to stop asking
 
-    # must be called holding self._cond
-    def _poll(self) -> Optional[int]:
+    # must be called holding self._cond. an interval of 0 only asks once, so passive polling asks again when the config is
+    # started again (starting), though never when features are read
+    def _poll(self, starting: bool = False) -> Optional[int]:
         if self._invalid_key:  # don't try again with a key the server rejected (404)
             return None
         self._cancel = False
         self._single_fetch = False
-        if self._passive and self._started and not self._needs_refresh():
+        again = starting and self._interval <= 0 and self._requested <= self._completed
+        if self._passive and self._started and not again and not self._needs_refresh():
             # a fetch in flight is only waited for while there are no features to use meanwhile
             if self._requested <= self._completed or self._repository.is_ready():
                 return None
@@ -318,7 +320,7 @@ class PollingEdgeService(EdgeService):
                 request = self._requested
             elif not (self._started and not self._cancel and self._succeeded >= self._context_request and
                       (first or self._interval > 0)):
-                request = self._poll()
+                request = self._poll(starting=True)
         await self._fetched(request)
 
     def client_evaluated(self):

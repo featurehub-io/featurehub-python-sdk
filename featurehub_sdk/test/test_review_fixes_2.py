@@ -653,12 +653,25 @@ class OneRequestTest(TestCase):
         self.assertEqual(self._contexts(), ['userkey=orm'])
 
     def test_contexts_changed_in_quick_succession_share_a_request(self):
-        config = self._config(delay=0.4)
+        config, go = self._config(), threading.Event()
+        self.addCleanup(go.set)
 
-        def change(name, after):
-            time.sleep(after)
-            config.new_context().user_key(name).build_sync()
-        run_threads(*[lambda n=n, i=i: change(n, 0.05 * i) for i, n in enumerate(('ling', 'orm', 'fiona', 'chago'))])
+        def answer(**kw):
+            go.wait(10)
+            return _reply(data=_body(_f()))
+        self.requests.side_effect = answer
+        edge, threads = config.get_or_create_edge_service(), []
+        # each changes once the one before has, and all of them while the first one's request is being answered
+        for name in ('ling', 'orm', 'fiona', 'chago'):
+            threads.append(self._building(config.new_context().user_key(name)))
+            until = time.monotonic() + 5
+            while (edge.context_header != f'userkey={name}' or not self.requests.call_count) and \
+                    time.monotonic() < until:
+                time.sleep(0.005)
+        go.set()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
         self.assertEqual(self._contexts(), ['userkey=ling', 'userkey=chago'])
 
     def test_another_contexts_features_are_never_called_current(self):

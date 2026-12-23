@@ -13,13 +13,14 @@
 #     settings: {colour: blue}
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 try:
     import yaml
@@ -111,6 +112,34 @@ def feature_id(key: str) -> str:
     return hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]
 
 
+# runs it without blocking the event loop. not asyncio.to_thread(), as asyncio.run() waits for that even once it has been
+# cancelled, and a file (on a network drive, say) can take any time to read
+async def _on_a_thread(call: Callable[[], Any]) -> Any:
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def finish(result, error):
+        if future.done():  # cancelled
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def run():
+        result = error = None
+        try:
+            result = call()
+        except Exception as err:
+            error = err
+        try:
+            loop.call_soon_threadsafe(finish, result, error)
+        except RuntimeError:  # the loop has been closed
+            pass
+    threading.Thread(target=run, name='featurehub-yaml-store', daemon=True).start()
+    return await future
+
+
 class LocalYamlFeatureStore(FeatureStore):
     """creates a feature for every entry in the YAML file's flagValues, read once when attached (or when load() is
     called), so they exist before (or without) FeatureHub. it keeps no copy of the repository's features"""
@@ -125,16 +154,24 @@ class LocalYamlFeatureStore(FeatureStore):
 
     async def attach(self, target: FeatureStoreTarget) -> None:
         self._target = target
-        self.load()
+        try:
+            values = await _on_a_thread(lambda: read_flag_values(self._filename))
+        except asyncio.CancelledError:  # too slow, or given up on: what it reads is dropped
+            if self._target is target:
+                self._target = None
+            raise
+        self._loaded(target, values)
 
     # (re)reads the file and gives its features to the repository as a full set
     def load(self) -> None:
-        if self._target is None:
+        target = self._target
+        if target is not None:
+            self._loaded(target, read_flag_values(self._filename))
+
+    def _loaded(self, target: FeatureStoreTarget, values: Optional[Dict[str, Any]]) -> None:
+        if values is None or self._target is not target:  # unusable, or closed meanwhile
             return
-        values = read_flag_values(self._filename)
-        if values is None:
-            return
-        environment_id = self._target.environment_id
+        environment_id = target.environment_id
         features = []
         for key, value in values.items():
             feature_type = detect_type(value)
@@ -144,7 +181,7 @@ class LocalYamlFeatureStore(FeatureStore):
             if prepared is not None:
                 feature['value'] = prepared
             features.append(feature)
-        self._target.repository.notify('features', features, SOURCE_LOCAL_YAML_STORE)
+        target.repository.notify('features', features, SOURCE_LOCAL_YAML_STORE)
 
     @property
     def connected(self) -> bool:

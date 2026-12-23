@@ -2,12 +2,14 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import urllib3
+import urllib3.connection
 
 log = logging.getLogger('featurehub_sdk')
 
@@ -66,11 +68,81 @@ def _no_retries() -> urllib3.Retry:
                          respect_retry_after_header=False)
 
 
-# one request, with its whole body read, in at most `timeout` seconds from when it is sent. urllib3's own timeout is only
-# for each read, so a response that keeps sending a little would never end
+# the deadline (time.monotonic()) of the request this thread is making in _request_within()
+_request_deadline = threading.local()
+
+
+# ends reading a response's headers at the request's deadline: urllib3 has no response to interrupt until they are all in
+class _HeadersWithin:
+    def getresponse(self):
+        until = getattr(_request_deadline, 'until', None)
+        sock = self.sock
+        if until is None or sock is None:
+            return super().getresponse()
+        lock = threading.Lock()
+        done = expired = False
+
+        def expire():
+            nonlocal expired
+            with lock:  # never once the headers are in, as the connection may be another request's by then
+                if done:
+                    return
+                expired = True
+                try:
+                    sock.shutdown(socket.SHUT_RD)
+                except OSError:  # it has just been closed
+                    log.debug("could not interrupt a request that took too long", exc_info=True)
+
+        timer = threading.Timer(max(until - time.monotonic(), 0), expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            resp = super().getresponse()
+        except Exception as err:
+            if expired:
+                raise TimeoutError("the response's headers took too long") from err
+            raise
+        finally:
+            with lock:
+                done = True
+            timer.cancel()
+        if expired:  # headers that were cut short look like ones that ended
+            resp.close()
+            raise TimeoutError("the response's headers took too long")
+        return resp
+
+
+class _HTTPConnection(_HeadersWithin, urllib3.connection.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_HeadersWithin, urllib3.connection.HTTPSConnection):
+    pass
+
+
+class _HTTPConnectionPool(urllib3.HTTPConnectionPool):
+    ConnectionCls = _HTTPConnection
+
+
+class _HTTPSConnectionPool(urllib3.HTTPSConnectionPool):
+    ConnectionCls = _HTTPSConnection
+
+
+# the pool to give _request_within()
+def _pool_manager(**kwargs) -> urllib3.PoolManager:
+    http = urllib3.PoolManager(**kwargs)
+    http.pool_classes_by_scheme = {'http': _HTTPConnectionPool, 'https': _HTTPSConnectionPool}
+    return http
+
+
+# one request, with its whole response read, in at most `timeout` seconds from when it is sent. urllib3's own timeout is
+# only for each read, so a response that keeps sending a little would never end. http is from _pool_manager()
 def _request_within(http: urllib3.PoolManager, timeout: float, *args, **kwargs) -> urllib3.BaseHTTPResponse:
-    until = time.monotonic() + timeout
-    resp = http.request(*args, preload_content=False, timeout=timeout, **kwargs)
+    until = _request_deadline.until = time.monotonic() + timeout
+    try:
+        resp = http.request(*args, preload_content=False, timeout=timeout, **kwargs)
+    finally:
+        _request_deadline.until = None
     expired = threading.Event()
 
     def expire():

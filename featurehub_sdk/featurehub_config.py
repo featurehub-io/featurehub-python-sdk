@@ -33,8 +33,10 @@ LEGACY_POLL_INTERVAL_ENV = "FEATUREHUB_POLL_INTERVAL"
 
 # a store that an init() is attaching, or has attached
 class _Attachment:
-    def __init__(self, store: FeatureStore):
+    # closing: it stands for the store being closed, so that nothing attaches it until that is done
+    def __init__(self, store: FeatureStore, closing: bool = False):
         self.store = store
+        self.closing = closing
         # its attach() has ended, whichever way
         self._ended = threading.Condition()
         self._has_ended = False
@@ -378,7 +380,7 @@ class FeatureHubConfig:
 
         return self
 
-    # attaches a store, or waits for another init() that is doing so: the stores' features come before the connection's.
+    # attaches a store, or waits for another init() that is doing so, or for it to be closed: the stores' features come before the connection's.
     # only waits for as long as is left
     async def _attach(self, store: FeatureStore, target: FeatureStoreTarget,
                       remaining: Callable[[], Optional[float]]):
@@ -421,10 +423,12 @@ class FeatureHubConfig:
                 if not attached and not closed:  # so the next init() tries again
                     self._attachments.remove(attachment)
                 # closed meanwhile, unless it has been started again and that is attaching it
-                close = closed and not any(a.store is attachment.store for a in self._attachments)
+                closing = []
+                if closed and not any(a.store is attachment.store and not a.closing for a in self._attachments):
+                    closing.append(_Attachment(attachment.store, closing=True))
+                    self._attachments.extend(closing)
             attachment.end(interrupted)
-            if close:
-                self._close_store(attachment.store)
+            self._close_stores(closing)
 
     # starts getting features, giving up waiting (but not the request) after `timeout` seconds
     async def _start(self, timeout: Optional[float]):
@@ -585,18 +589,18 @@ class FeatureHubConfig:
             if self._client_eval else \
             ServerEvalFeatureContext(repository, edge_service, self._current_edge_service)
 
-    def _close_stores(self):
-        with self._lock:
-            self._attachments = []
-        for store in self._ordered_stores():
-            self._close_store(store)
-
-    @staticmethod
-    def _close_store(store: FeatureStore):
-        try:
-            store.close()
-        except Exception:
-            log.exception("failed to close feature store %s", type(store).__name__)
+    # closes the stores of these, which are in self._attachments until each is closed: an init() that is starting again
+    # waits for that, or its new attachment would be closed instead
+    def _close_stores(self, closing: List[_Attachment]):
+        for attachment in closing:
+            try:
+                attachment.store.close()
+            except Exception:
+                log.exception("failed to close feature store %s", type(attachment.store).__name__)
+            finally:
+                with self._lock:
+                    self._attachments = [a for a in self._attachments if a is not attachment]
+                attachment.end(interrupted=True)
 
     # stops getting features and closes the stores. the last features can still be read, but nothing connects again (not a
     # read, nor building a context) unless init() is called
@@ -606,4 +610,8 @@ class FeatureHubConfig:
             edge, self._edge_service = self._edge_service, None
         if edge is not None:
             edge.close()
-        self._close_stores()
+        with self._lock:
+            closing = [_Attachment(store, closing=True) for store in self._ordered_stores()]
+            # another close() may still be closing them
+            self._attachments = [a for a in self._attachments if a.closing] + closing
+        self._close_stores(closing)

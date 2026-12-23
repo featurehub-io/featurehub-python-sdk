@@ -33,6 +33,19 @@ _QUIET_CONNECTION = 5 * 60.0
 _SHORT_CONNECTION_WARNING = 3
 
 
+# a stream that isn't sent in chunks (by an HTTP/1.0 proxy, say), as it arrives: urllib3 would wait for 64KB of it
+class _Unchunked:
+    def __init__(self, response: urllib3.BaseHTTPResponse):
+        self._response = response
+
+    def __iter__(self):
+        while data := self._response.read1(65536):
+            yield data
+
+    def close(self):
+        self._response.close()
+
+
 class _StreamingThread(threading.Thread):
     _cancel: bool
     _http: urllib3.PoolManager
@@ -148,7 +161,7 @@ class _StreamingThread(threading.Thread):
                 else:
                     opened = True
                     self._response = resp
-                    self._client = sseclient.SSEClient(resp)
+                    self._client = sseclient.SSEClient(resp if resp.chunked else _Unchunked(resp))
                     if self._cancel:  # closed before there was a client for close() to close
                         break
                     for event in self._client.events():

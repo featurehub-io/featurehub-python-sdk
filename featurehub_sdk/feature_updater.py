@@ -12,9 +12,7 @@ from enum import Enum
 from typing import Any, Dict, Optional
 from urllib.parse import quote, urlsplit, urlunsplit
 
-import urllib3
-
-from featurehub_sdk.edge_service import _request_headers, _request_within
+from featurehub_sdk.edge_service import _pool_manager, _request_headers, _request_within
 
 log = logging.getLogger('featurehub_sdk')
 
@@ -82,7 +80,7 @@ class FeatureUpdater:
         self._api_key = api_key
         self._headers = dict(headers) if headers else {}
         self._timeout = self.TIMEOUT if timeout is None else timeout
-        self._http = urllib3.PoolManager()
+        self._http = _pool_manager()
 
     # <host>/features/<apiKey>/<featureKey>: the API key as it is (its / are path separators, as when streaming), the
     # feature key encoded as a path segment, and a query string in the host kept after the path

@@ -14,7 +14,7 @@ from typing import List
 from flask import Flask, jsonify, abort, request, Response
 from flask_cors import CORS
 
-from featurehub_sdk.client_context import ClientContext
+from featurehub_sdk.client_context import ClientContext, Readiness
 from featurehub_sdk.version import sdk_version
 from featurehub_sdk.featurehub_config import FeatureHubConfig
 from featurehub_sdk.redis_store import RedisFeatureStore
@@ -99,6 +99,12 @@ def create_app(config=None):
     # replace them in between. a client evaluated key's contexts don't affect each other, so nothing has to wait
     context_lock = nullcontext() if fh_config.client_evaluated() else threading.Lock()
 
+    # build() returns after 10 seconds, or if the request fails, with the previous context's features still held: with
+    # several users those would be someone else's, so the request fails instead
+    def check_current():
+        if not fh_config.client_evaluated() and fh_config.repository().readiness != Readiness.Ready:
+            abort(503)
+
     # Definition of the routes. Put them into their own file. See also
     # Flask Blueprints: http://flask.pocoo.org/docs/latest/blueprints
 
@@ -106,6 +112,7 @@ def create_app(config=None):
     async def async_name_arg(name):
         with context_lock:
             ctx = await fh_config.new_context().user_key(name).build()
+            check_current()
             uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
         return "HELLO WORLD" if uppercase else "hello world"
 
@@ -113,6 +120,7 @@ def create_app(config=None):
     def name_arg(name):
         with context_lock:
             ctx = fh_config.new_context().user_key(name).build_sync()
+            check_current()
             uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
         return "HELLO WORLD" if uppercase else "hello world"
 
@@ -221,6 +229,7 @@ def create_app(config=None):
 
         with context_lock:
             ctx = fh_config.new_context().user_key(user).build_sync()
+            check_current()
             for todo in todos:
                 new_todos.append(Todo(todo.todo_id, process_title(ctx, todo.title), todo.resolved).to_dict())
 

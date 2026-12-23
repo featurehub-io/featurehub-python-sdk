@@ -8,8 +8,8 @@ from typing import Callable, Dict, List, Optional
 
 import urllib3
 
-from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _no_retries, _request_headers, \
-    _request_within, minimum_server_poll_interval
+from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _no_retries, _pool_manager, \
+    _request_headers, _request_within, minimum_server_poll_interval
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.version import sdk_version
 
@@ -59,7 +59,7 @@ class PollingRequest:
         # how many times the context has changed
         self._context_number = 0
         self._timeout = _env_seconds('FEATUREHUB_POLLING_REQ_TIMEOUT', self.TIMEOUT)
-        self._http = urllib3.PoolManager(retries=_no_retries())
+        self._http = _pool_manager(retries=_no_retries())
 
     # apiKey (each, in order), contextSha, sdk_version: featurehub-protocol.yaml featurehub_edge.query_parameters
     def url(self, sha_context: str = "0") -> str:
