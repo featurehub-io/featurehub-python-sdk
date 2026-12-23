@@ -62,14 +62,19 @@ def read_flag_values(filename: str) -> Optional[Dict[str, Any]]:
     except FileNotFoundError:
         log.warning("featurehub local yaml file %s does not exist", filename)
         return None
-    except (OSError, yaml.YAMLError, ValueError) as err:  # ValueError: an impossible date, or not UTF-8
+    # ValueError: an impossible date, or not UTF-8. RecursionError: nested too deeply
+    except (OSError, yaml.YAMLError, ValueError, RecursionError) as err:
         log.error("failed to read featurehub local yaml file %s: %s", filename, err)
         return None
     values = data.get('flagValues') if isinstance(data, dict) else None
     if not isinstance(values, dict):
         log.error("featurehub local yaml file %s has no flagValues map", filename)
         return None
-    return {str(k): _normalise(v) for k, v in values.items()}
+    try:
+        return {str(k): _normalise(v) for k, v in values.items()}
+    except RecursionError:  # an alias inside what it is an alias for
+        log.error("featurehub local yaml file %s has a value that contains itself", filename)
+        return None
 
 
 def detect_type(value: Any) -> str:

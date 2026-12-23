@@ -343,7 +343,9 @@ def _instant(value: Any) -> Optional[datetime.datetime]:
 
 
 class DateMatcher(StrategyMatcher):
-    FORMAT = '%Y-%m-%d'
+    # not strftime, whose %Y has fewer than 4 digits for an early year on some platforms
+    def _format(self, instant: datetime.datetime) -> str:
+        return instant.date().isoformat()
 
     def _value(self, value: Any) -> str:
         # DATE values are compared as they are: they should already be YYYY-MM-DD
@@ -356,11 +358,12 @@ class DateMatcher(StrategyMatcher):
         instant = _instant(supplied_value)
         if instant is None:
             return False
-        return _string_match(instant.strftime(self.FORMAT), attr.conditional, [self._value(v) for v in _values(attr)])
+        return _string_match(self._format(instant), attr.conditional, [self._value(v) for v in _values(attr)])
 
 
 class DateTimeMatcher(DateMatcher):
-    FORMAT = '%Y-%m-%dT%H:%M:%SZ'
+    def _format(self, instant: datetime.datetime) -> str:
+        return format_date_time(instant)
 
     # a value that is an ISO-8601 date-time is normalised as the supplied one is (UTC, to the second), so both sides
     # are compared to the second; anything else is used as it is
@@ -577,7 +580,7 @@ class ApplyFeature:
                 current = self._clock()
                 field_type = self._field_type(attr)
                 if field_type == RolloutStrategyFieldType.Date:
-                    supplied = [current.astimezone(datetime.timezone.utc).strftime('%Y-%m-%d')]
+                    supplied = [current.astimezone(datetime.timezone.utc).date().isoformat()]
                 elif field_type == RolloutStrategyFieldType.Datetime:
                     supplied = [format_date_time(current)]
 

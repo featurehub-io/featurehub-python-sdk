@@ -16,6 +16,7 @@ from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.polling_edge_service import PollingEdgeService
 from featurehub_sdk.strategy_matchers import MatcherRegistry
 from featurehub_sdk.streaming_edge_service import StreamingEdgeClient, _StreamingThread
+from featurehub_sdk.test.test_review_fixes_2 import run_threads
 
 CLIENT_KEY = 'default/a1b2c3/ling*orm'
 SERVER_KEY = 'default/a1b2c3/lingorm'
@@ -314,11 +315,7 @@ class OneConnectionTest(TestCase):  # one-connection, transport.one_connection
         def run():
             start.wait()
             asyncio.run(config.init(wait_for_ready=10))
-        threads = [threading.Thread(target=run) for _ in range(20)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(20)
+        run_threads(*[run] * 20)
 
     def test_threads_starting_at_once_share_one_connection(self):
         made, attached = [], []
@@ -369,11 +366,7 @@ class OneConnectionTest(TestCase):  # one-connection, transport.one_connection
 
         with patch('featurehub_sdk.streaming_edge_service._StreamingThread', side_effect=lambda *a: Slow()):
             client = StreamingEdgeClient('http://edge/', [CLIENT_KEY], MagicMock())
-            threads = [threading.Thread(target=lambda: asyncio.run(client.poll())) for _ in range(20)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(20)
+            run_threads(*[lambda: asyncio.run(client.poll())] * 20)
         self.assertEqual(len(started), 1)
 
     def test_nothing_connects_after_close(self):

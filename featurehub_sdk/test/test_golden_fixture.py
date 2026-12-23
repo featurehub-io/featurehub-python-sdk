@@ -30,7 +30,8 @@ class GoldenFixtureTest(unittest.TestCase):
         # the fixture is generated with TZ=UTC: date-times without an offset are local time
         cls._tz = os.environ.get('TZ')
         os.environ['TZ'] = 'UTC'
-        time.tzset()
+        if hasattr(time, 'tzset'):  # not on Windows
+            time.tzset()
 
     @classmethod
     def tearDownClass(cls):
@@ -38,7 +39,8 @@ class GoldenFixtureTest(unittest.TestCase):
             os.environ.pop('TZ', None)
         else:
             os.environ['TZ'] = cls._tz
-        time.tzset()
+        if hasattr(time, 'tzset'):  # not on Windows
+            time.tzset()
 
     def _assert_no_failures(self, failures, total):
         self.assertEqual(failures, [], f"{len(failures)} of {total} fixture cases failed, the first: {failures[:10]}")
@@ -99,7 +101,7 @@ class GoldenFixtureTest(unittest.TestCase):
             if case['name'] == 'empty strategy first' and case['context'].get('userkey'):
                 result = apply.apply([RolloutStrategy(s) for s in case['strategies']], 'key',
                                      case['featureValueId'], _context(case['context']))
-                self.assertTrue(result.matched, case)
+                self.assertEqual((result.matched, result.strategy_id, result.value), (True, 'all', 'everyone'), case)
 
 
 if __name__ == '__main__':

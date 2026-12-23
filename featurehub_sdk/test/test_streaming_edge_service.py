@@ -379,13 +379,16 @@ class StreamingProtocolTest(TestCase):
         thread._http = MagicMock()
         thread._http.request.return_value = resp
 
+        made = MagicMock(name="sse-client")
+
         def client(r):
             thread.close()  # close() lands before the client is stored, so it has nothing to close
-            return MagicMock(name="sse-client")
+            return made
 
         with patch("featurehub_sdk.streaming_edge_service.sseclient.SSEClient", side_effect=client) as sse:
             thread.run()
-        sse.return_value.events.assert_not_called()
+        sse.assert_called_once()
+        made.events.assert_not_called()
         repo.notify.assert_not_called()
         resp.release_conn.assert_called()
 

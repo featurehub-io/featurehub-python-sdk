@@ -91,6 +91,7 @@ class FeatureStore:
     notify('features', features, source=<its own source>) and, if it keeps a copy, follows the repository's raw feature
     updates (register_raw_update_listener), ignoring those from its own source"""
 
+    # it is cancelled if init() is, or runs out of time (init(wait_for_ready=...)), and called again by the next init()
     async def attach(self, target: FeatureStoreTarget) -> None:
         pass
 

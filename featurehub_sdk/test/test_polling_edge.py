@@ -63,7 +63,7 @@ class PollingEdgeServiceTest(TestCase):
                                                           'X-SDK-Version': sdk_version,
                                                           'if-none-match': 'abcde'
                                                           },
-                                                 timeout=PollingEdgeService.TIMEOUT)
+                                                 timeout=PollingEdgeService.TIMEOUT, preload_content=False)
             self.assertEqual(poller.interval, 16)
             self.assertTrue(poller.stopped)
 
@@ -84,7 +84,7 @@ class PollingEdgeServiceTest(TestCase):
                                                           'X-SDK-Version': sdk_version,
                                                           'x-featurehub': '1234'
                                                           },
-                                                 timeout=PollingEdgeService.TIMEOUT)
+                                                 timeout=PollingEdgeService.TIMEOUT, preload_content=False)
 
     def test_with_failure(self):
         with patch("urllib3.PoolManager") as http_class_mock:
@@ -615,7 +615,7 @@ class PollingProtocolTest(TestCase):
     def test_etag_from_a_previous_context_is_not_kept(self):
         with patch("urllib3.PoolManager") as http_class_mock:
             def respond(**kwargs):
-                poller._request._context = 'userkey=orm'  # the context changed while the request was in flight
+                poller._request.change_context('userkey=orm')  # the context changed while the request was in flight
                 resp = MagicMock(name="http-response")
                 resp.status = 200
                 resp.headers = {'etag': '"keep-silent"'}

@@ -24,7 +24,9 @@ docker build -t featurehub/python-example:1.0 .
 Set these environment variables to choose how the example gets its features:
 
 - `FEATUREHUB_EDGE_URL`, and `FEATUREHUB_CLIENT_API_KEY` or `FEATUREHUB_SERVER_API_KEY` (the client key is used if both
-  are set). A server evaluated key has to poll, and there is no `/features` endpoint with one
+  are set). A server evaluated key has to poll, and there is no `/features` endpoint with one. It is only supported
+  here for the e2e tests: a server evaluated key must only ever have one user, so your own server needs a client
+  evaluated key
 - `FEATUREHUB_CONNECT_INTERVAL` (such as `5s`): poll at that interval rather than stream
 - `FEATUREHUB_REDIS_URL` (such as `redis://localhost:6379`): share the features with other processes through Redis
 - `FEATUREHUB_READ_ONLY=true`, with `FEATUREHUB_REDIS_URL`: get the features from Redis alone, with no connection to

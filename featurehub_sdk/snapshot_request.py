@@ -5,7 +5,7 @@ from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 import urllib3
 
-from featurehub_sdk.edge_service import _env_seconds, _no_retries, _request_headers
+from featurehub_sdk.edge_service import _env_seconds, _no_retries, _request_headers, _request_within
 from featurehub_sdk.feature_snapshot import FeatureSnapshot, FeatureSnapshotFormatError, etag_for
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult
 
@@ -43,6 +43,9 @@ class SnapshotRequest:
         self._send_context = send_context
         self._lock = threading.Lock()
         self._context: Optional[str] = None
+        self._attributes: Optional[Dict[str, List[str]]] = None
+        # how many times the context has changed
+        self._context_number = 0
         self._url = features_url
         # the ETag held, and the URL it was fetched for: it is only sent with exactly that URL
         self._etag: Optional[str] = None
@@ -63,19 +66,39 @@ class SnapshotRequest:
     # sent for its own URL: going back to a context must get its features, as a 304 would leave the repository Stale
     def change_context(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]] = None) -> bool:
         with self._lock:
-            if self._context == header:
+            if self._context == header and self._same_attributes(attributes):
                 return False
             self._context = header
+            self._attributes = attributes
+            self._context_number += 1
             self._etag = None
             self._etag_url = None
             self._url = snapshot_url(self._features_url, attributes if self._send_context else None)
             return True
 
+    @property
+    def context_number(self) -> int:
+        with self._lock:
+            return self._context_number
+
+    # the header joins an attribute's values with commas, so it is the same for ['a', 'b'] and ['a,b'], but the query
+    # parameters sent are not
+    def _same_attributes(self, attributes: Optional[Dict[str, List[str]]]) -> bool:
+        return not self._send_context or (attributes or {}) == (self._attributes or {})
+
+    def same_attributes(self, attributes: Optional[Dict[str, List[str]]]) -> bool:
+        with self._lock:
+            return self._same_attributes(attributes)
+
     def fetch(self, wanted: Callable[[], bool]) -> FetchResult:
         with self._lock:
-            url = self._url
+            url, number = self._url, self._context_number
             etag = self._etag if self._etag_url == url else None
+        result = self._fetch(wanted, url, number, etag)
+        result.context_number = number
+        return result
 
+    def _fetch(self, wanted: Callable[[], bool], url: str, number: int, etag: Optional[str]) -> FetchResult:
         sdk_headers = {'Accept': 'application/json'}
         if etag:
             sdk_headers['If-None-Match'] = etag
@@ -84,22 +107,25 @@ class SnapshotRequest:
         log.debug("fetching features from %s", url)
 
         try:
-            resp = self._http.request(method='GET', url=url, headers=headers, timeout=self._timeout)
-            if not wanted() or url != self.url():  # closed, or the context changed while waiting
+            resp = _request_within(self._http, self._timeout, method='GET', url=url, headers=headers)
+            if not wanted() or self.context_number != number:  # closed, or the context changed while waiting
                 return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
             if resp.status == 200:
                 snapshot = FeatureSnapshot.decode(resp.data)
-                with self._lock:
-                    if self._url != url:
-                        return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
-                    # the server's ETag, else its sha; with neither, no ETag (a client computes no SHA)
-                    self._etag = resp.headers.get('etag') or (etag_for(snapshot.sha) if snapshot.sha else None)
-                    self._etag_url = url
                 load = getattr(self._repository, 'load_feature_snapshot', None)
                 if load is not None:
                     load(snapshot)
                 else:  # a repository of your own
                     self._repository.notify('features', snapshot.features)
+                # only kept once they are loaded, or a 304 would follow a failure and they would never be
+                with self._lock:
+                    superseded = self._context_number != number
+                    if not superseded:
+                        # the server's ETag, else its sha; with neither, no ETag (a client computes no SHA)
+                        self._etag = resp.headers.get('etag') or (etag_for(snapshot.sha) if snapshot.sha else None)
+                        self._etag_url = url
+                if superseded:  # while they were being applied, so they are not the features of the context wanted now
+                    self._repository.not_ready()
                 return FetchResult(FetchOutcome.FEATURES, status=resp.status)
         except FeatureSnapshotFormatError as err:
             log.error("the features from %s are not a feature snapshot: %s", url, err)

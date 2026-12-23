@@ -32,7 +32,7 @@ class _Redis(fakeredis.FakeRedis):
     def execute_command(self, *args, **options):
         if self.down:
             raise redis.ConnectionError('no juad today')
-        if args[0] == 'GET' and args[1] == FEATURES and self.before_read is not None:
+        if args[0] in ('GET', 'MGET') and FEATURES in args and self.before_read is not None:
             action, self.before_read = self.before_read, None
             action()
         return super().execute_command(*args, **options)

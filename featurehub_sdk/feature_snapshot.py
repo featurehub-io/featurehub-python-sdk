@@ -5,10 +5,16 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, List, Optional
 
 FEATURE_TYPES = ('BOOLEAN', 'STRING', 'NUMBER', 'JSON')
+
+
+# one entity tag in an If-None-Match list: quoted, when it may have commas in it, or anything else up to the next comma
+_ENTITY_TAG = re.compile(r'\s*((?:W/)?"[^"]*"|[^,]*)[^,]*(?:,|$)')
 
 
 class FeatureSnapshotFormatError(ValueError):
@@ -48,13 +54,28 @@ def if_none_match_matches(header: Optional[str], etag: str) -> bool:
     * or equals the ETag exactly, quotes included"""
     if not header:
         return False
-    for tag in header.split(','):
+    for tag in _ENTITY_TAG.findall(header):
         tag = tag.strip()
         if tag.startswith('W/'):
             tag = tag[2:]
         if tag == '*' or tag == etag:
             return True
     return False
+
+
+def is_version(version: Any) -> bool:
+    """whether it can be a feature's version: a finite number"""
+    return isinstance(version, (int, float)) and not isinstance(version, bool) and \
+        (isinstance(version, int) or math.isfinite(version))
+
+
+def are_strategies(strategies: Any) -> bool:
+    """whether it can be a feature's strategies: a list of objects, whose attributes are lists of objects, or null"""
+    if not strategies:
+        return strategies is None or isinstance(strategies, list)
+    return isinstance(strategies, list) and all(isinstance(s, dict) for s in strategies) and all(
+        not s.get('attributes') or (isinstance(s['attributes'], list) and
+                                    all(isinstance(a, dict) for a in s['attributes'])) for s in strategies)
 
 
 def _decode_feature(feature: Any) -> dict:
@@ -65,13 +86,12 @@ def _decode_feature(feature: Any) -> dict:
             raise FeatureSnapshotFormatError(f"a feature needs a string {name}: {feature!r}")
     version = feature.get('version')
     # required in a snapshot, and never defaulted to 0: the SHA, the update rule and change events all depend on it
-    if isinstance(version, bool) or not isinstance(version, (int, float)):
+    if not is_version(version):
         raise FeatureSnapshotFormatError(f"feature {feature['key']!r} needs a numeric version")
     if feature.get('type') not in FEATURE_TYPES:
         raise FeatureSnapshotFormatError(f"feature {feature['key']!r} has an invalid type {feature.get('type')!r}")
-    strategies = feature.get('strategies')
-    if strategies is not None and not isinstance(strategies, list):
-        raise FeatureSnapshotFormatError(f"feature {feature['key']!r} has strategies that are not a list")
+    if not are_strategies(feature.get('strategies')):
+        raise FeatureSnapshotFormatError(f"feature {feature['key']!r} has strategies that are not a list of strategies")
     decoded = dict(feature)
     decoded['version'] = int(version)
     return decoded

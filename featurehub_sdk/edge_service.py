@@ -3,6 +3,7 @@ import math
 import os
 import re
 import threading
+import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -63,6 +64,37 @@ def parse_duration(value: str) -> float:
 def _no_retries() -> urllib3.Retry:
     return urllib3.Retry(total=None, connect=0, read=0, status=0, other=0, redirect=3,
                          respect_retry_after_header=False)
+
+
+# one request, with its whole body read, in at most `timeout` seconds from when it is sent. urllib3's own timeout is only
+# for each read, so a response that keeps sending a little would never end
+def _request_within(http: urllib3.PoolManager, timeout: float, *args, **kwargs) -> urllib3.BaseHTTPResponse:
+    until = time.monotonic() + timeout
+    resp = http.request(*args, preload_content=False, timeout=timeout, **kwargs)
+    expired = threading.Event()
+
+    def expire():
+        expired.set()
+        try:
+            resp.shutdown()  # ends the read in progress
+        except Exception:  # it has just finished
+            log.debug("could not interrupt a request that took too long", exc_info=True)
+
+    timer = threading.Timer(max(until - time.monotonic(), 0), expire)
+    timer.daemon = True
+    try:
+        timer.start()
+        resp.data  # reads it, and keeps it
+    except Exception:
+        resp.close()
+        if not expired.is_set():
+            raise
+    finally:
+        timer.cancel()
+    if expired.is_set():
+        resp.close()
+        raise urllib3.exceptions.TimeoutError(f"no complete response within {timeout}s")
+    return resp
 
 
 # reads a positive duration (parse_duration) from an environment variable, in seconds, falling back to the default if
@@ -138,7 +170,8 @@ class EdgeService:
 
     # the context has changed (server evaluated keys, or a snapshot client sending its context): fetch the features
     # for it. header is its x-featurehub header, and attributes the same attributes as name -> values (as strings),
-    # for a source that takes the context another way (a snapshot server takes them as query parameters)
+    # for a source that takes the context another way (a snapshot server takes them as query parameters). it returns
+    # once they have arrived, or the newest context's if it changes again meanwhile, and limits how long it waits
     async def context_change(self, header: str, attributes: Optional[Dict[str, List[str]]] = None):
         pass
 
@@ -158,6 +191,11 @@ class EdgeService:
     @context_header.setter
     def context_header(self, header: Optional[str]):
         self._context_header = header
+
+    # whether attributes are those of the last context_change(), for a source that is sent them rather than the header:
+    # the header can't tell a list of values from one value with commas in it. asked when the headers are the same
+    def same_attributes(self, attributes: Optional[Dict[str, List[str]]]) -> bool:
+        return True
 
     # called as features are read: a passive poller fetches if its features are older than its interval. it must not
     # block. other edge services do nothing

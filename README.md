@@ -53,7 +53,9 @@ specifications. Most applications need no code changes, but go through these ste
    environment's polling interval set in FeatureHub (`pollInterval`) does.
 
 4. **Check how you use `is_ready()`.** It is now true whenever features are held, including:
-   - while a Server Evaluated context change is being fetched (the previous context's features are still served);
+   - while a change to a Server Evaluated context's attributes is being fetched (the values for the previous attributes
+     are still returned). They are the same user's values, as a Server Evaluated key must only ever have
+     [one user, one config and one context](#server-evaluated-api-keys-one-user-one-config-one-context);
    - after FeatureHub has rejected the API key, if features had already been received;
    - after the environment has gone stale.
 
@@ -182,9 +184,9 @@ There are two options - a Server Evaluated API Key and a Client Evaluated API Ke
 
 Client Side evaluation is intended for use in secure environments (such as microservices) and is intended for rapid client side evaluation, per request for example.
 
-Server Side evaluation is more suitable when you are using an _insecure client_. (e.g. command line tool). This also means you evaluate one user per client: a Server Evaluated key has **one context per `FeatureHubConfig`** (see
-[Server Evaluated API Keys: one context per config](#server-evaluated-api-keys-one-context-per-config)). A server
-handling requests for many users should use a Client Evaluated key.
+Server Side evaluation is more suitable when you are using an _insecure client_. (e.g. command line tool). A Server Evaluated key is for **one user, one `FeatureHubConfig` and one context**, never, ever more (see
+[Server Evaluated API Keys](#server-evaluated-api-keys-one-user-one-config-one-context)). A server handling requests
+for many users needs a Client Evaluated key.
 
 #### 2. Create FeatureHub config:
 
@@ -278,17 +280,20 @@ Check for FeatureHub Repository readiness:
 - `Readiness.Stale`: the features are still used, but may not be current - either a Server Evaluated context change is
   being fetched, or FeatureHub has stopped sending updates for good. `config.connection_failed` (the API key was
   rejected) and `config.environment_stale` (the environment is stale) say whether it has stopped
-- `Readiness.Failed`: the API key was rejected before any features were received. This is final: if a feature store
-  supplies features later they are used, but `is_ready()` stays false
+- `Readiness.Failed`: the API key was rejected before any features were received. This is final until the config is
+  started again: if a feature store supplies features later they are used, but `is_ready()` stays false
 
 `init()` waits for the first poll when polling, but returns as soon as a stream has been started. To wait until the
-features have arrived, give it the longest time to wait, in seconds (the first poll included). If they haven't arrived by
+features have arrived, give it the longest time to wait, in seconds (loading any feature stores and the first poll
+included). If they haven't arrived by
 then, or FeatureHub rejects the API key first, it raises `FeatureHubNotReadyError` (whose `readiness` says which).
 Features that arrive just before FeatureHub stops sending updates (a stale environment) count as arrived.
 
 If the features just haven't arrived in time (`Readiness.NotReady`), the config keeps trying: you can carry on, and it
-becomes ready when they arrive. With passive polling it only asks again when a feature is read. Call `config.close()` if
-you want to give up instead. If the API key was rejected (`Readiness.Failed`), the config has been closed:
+becomes ready when they arrive. With passive polling it only asks again when a feature is read. There are two exceptions:
+with a polling interval of 0 it asked once and doesn't ask again (call `init()` again to), and if
+`config.environment_stale` is true FeatureHub will send nothing more. Call `config.close()` if you want to give up
+instead. If the API key was rejected (`Readiness.Failed`), the config has been closed:
 
 ```python3
 from featurehub_sdk.featurehub_config import FeatureHubNotReadyError
@@ -301,7 +306,8 @@ except FeatureHubNotReadyError as e:
 
 Call `config.close()` when you have finished with the config: it stops the connection and closes any feature stores. The
 last features can still be read, but reading them or building a context doesn't connect again. To start again, call
-`init()`: it makes one new connection, and contexts you already have use it. A closed Redis store can't be used again, so
+`init()`: it makes one new connection, even if the last one was rejected or its environment was stale, and contexts you
+already have use it. A closed Redis store can't be used again, so
 if the config has one (a read-only config always does), create a new config and store instead.
 
 You can also listen for these changes. Each register call returns a function that removes the listener. Listeners are
@@ -381,39 +387,32 @@ async def async_name_arg(name):
 The examples above, which build a new context for each request, are for **Client Evaluated** keys: each context is
 evaluated locally, so any number of threads and users can have their own contexts at the same time.
 
-#### Server Evaluated API Keys: one context per config
+#### Server Evaluated API Keys: one user, one config, one context
 
-With a Server Evaluated key, FeatureHub evaluates the features for the context, and the SDK holds the features of
-**one context at a time for the whole `FeatureHubConfig`**. Every context created by `config.new_context()` shares
-that one repository and one connection to FeatureHub. Building a context with different attributes replaces the
-features for everyone: the SDK asks FeatureHub for the new context's features, and until they arrive the repository
-is `Readiness.Stale` and still holds the previous context's features. `build()` waits for them, but if the request
-fails it logs that and returns, still `Readiness.Stale`. Building a context with the same attributes again makes a new
-request; once the features have arrived it does nothing.
+**A Server Evaluated key is for one user, with one `FeatureHubConfig` and one context. Never, ever use one for more
+than one user.** A server handling many users needs a **Client Evaluated** key.
 
-So **do not** let several threads, tasks or users each build their own context and read features from it at the
-same time. A context built for `userkey=alice` can read features that were fetched for `userkey=bob`, because another
-request changed the context between the build and the read. Nothing raises an error: the values are just for the
-wrong user.
+FeatureHub evaluates the features for the context, and the SDK holds only that one set of features: every context
+created by `config.new_context()` shares it. If a second user's context is built, it replaces the first user's features,
+and either user can be given the other's values. Nothing raises an error, and `build()` waiting for the new features
+doesn't prevent it. This only happens if the rule above is broken. If a different user signs in, close the config and
+create a new one for them.
 
-If your code does change the context, serialise each change together with all the reads that depend on it, so that
-no other change can happen in between:
+Create the context once, for your one user, and keep it. If that user's attributes change, change them on the same
+context and build it again:
 
 ```python3
-import asyncio
+ctx = await config.new_context().user_key('alice').build()
 
-context_lock = asyncio.Lock()  # one per FeatureHubConfig (use a threading.Lock for synchronous code)
-
-async def title_for(name):
-    async with context_lock:
-        ctx = await config.new_context().user_key(name).build()  # waits for this context's features
-        uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
-    return "HELLO WORLD" if uppercase else "hello world"
+# later, when the same user upgrades their account
+await ctx.attribute_values('plan', ['premium']).build()
 ```
 
-Each change is a request to FeatureHub, so this works for a process that acts for one user, or that changes users
-rarely (a command line tool, a batch job going through users one by one). For a server acting for many users at once,
-use a Client Evaluated key, which needs no lock and makes no request per user.
+Until the features for the new attributes arrive, the repository is `Readiness.Stale` and still returns that user's
+previous values. `build()` waits for them, for up to 10 seconds. If they take longer, or the request fails, it logs that
+and returns, still `Readiness.Stale`; features that arrive later are still used. If the attributes change again before
+the first change has finished, both calls wait for the newest features.
+Building with the same attributes again makes a new request; once the features have arrived it does nothing.
 
 See more options to request feature states [here](https://github.com/featurehub-io/featurehub-python-sdk/blob/main/featurehub_sdk/client_context.py)
 
@@ -476,8 +475,8 @@ asyncio.run(config.init())
 By default the features come with their strategies, and each context is evaluated locally, so a context per request
 works as with a Client Evaluated key (this needs a server that serves strategies without a context, above). With
 `send_context=True` the context is sent as query parameters instead, and the server evaluates the features for it:
-there is then **one context per config**, as with a Server Evaluated key (see
-[one context per config](#server-evaluated-api-keys-one-context-per-config)). The client sends `If-None-Match`, so an
+the client must then have only **one user, one config and one context**, as with a Server Evaluated key (see
+[Server Evaluated API Keys](#server-evaluated-api-keys-one-user-one-config-one-context)). The client sends `If-None-Match`, so an
 unchanged set of features is a `304`. A `4xx` response other than `429` stops it for good; anything else is retried at
 the next poll.
 

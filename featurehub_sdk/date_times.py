@@ -61,4 +61,5 @@ def to_second(instant: datetime.datetime) -> datetime.datetime:
 
 # YYYY-MM-DDTHH:MM:SSZ: UTC, any fraction of a second dropped (truncated, not rounded)
 def format_date_time(instant: datetime.datetime) -> str:
-    return to_second(instant.astimezone(UTC)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    # not strftime, whose %Y has fewer than 4 digits for an early year on some platforms
+    return instant.astimezone(UTC).replace(tzinfo=None).isoformat(timespec='seconds') + 'Z'

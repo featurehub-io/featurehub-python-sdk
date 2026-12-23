@@ -1,5 +1,6 @@
 from typing import Optional, Union
 import json
+import math
 import os
 import re
 
@@ -37,10 +38,14 @@ class InterceptorValue:
         if expected_type == 'NUMBER':
             if isinstance(val, bool):
                 return None
-            if isinstance(val, (int, float)):
-                return float(val)
-            if isinstance(val, str) and _STRICT_NUMBER.fullmatch(val.strip()):
-                return float(val)
+            if isinstance(val, float):
+                return val
+            if isinstance(val, int) or (isinstance(val, str) and _STRICT_NUMBER.fullmatch(val.strip())):
+                try:
+                    number = float(val)
+                except OverflowError:
+                    return None
+                return number if math.isfinite(number) else None  # it is too big
             return None
         if expected_type == 'JSON':
             if isinstance(val, str):

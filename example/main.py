@@ -7,6 +7,8 @@ See also https://www.python-boilerplate.com/flask
 import os
 import asyncio
 import logging.config
+import threading
+from contextlib import nullcontext
 from typing import List
 
 from flask import Flask, jsonify, abort, request, Response
@@ -44,8 +46,8 @@ class Todo:
                 'resolved': self.resolved}
 
 # this server's FeatureHub configuration, from the environment:
-# - FEATUREHUB_CLIENT_API_KEY, or else FEATUREHUB_SERVER_API_KEY, which has to poll (FEATUREHUB_CONNECT_INTERVAL). all the
-#   users share a server evaluated key's one context, so it is only safe here with one request at a time
+# - FEATUREHUB_CLIENT_API_KEY, or else FEATUREHUB_SERVER_API_KEY, which has to poll (FEATUREHUB_CONNECT_INTERVAL). the
+#   server key is only for the e2e tests: it must only ever have one user, so a real server needs a client evaluated key
 # - FEATUREHUB_REDIS_URL shares the features with other processes through Redis. with FEATUREHUB_READ_ONLY=true they come
 #   from Redis alone, and another process has to keep it up to date
 def featurehub_config() -> FeatureHubConfig:
@@ -92,23 +94,27 @@ def create_app(config=None):
     print("starting featurehub")
     asyncio.run(fh_config.init())
 
+    # don't copy this: a server evaluated key must only ever have one user, but the e2e tests run several through this
+    # server. the lock is held from building a context until its features have been read, so that another request can't
+    # replace them in between. a client evaluated key's contexts don't affect each other, so nothing has to wait
+    context_lock = nullcontext() if fh_config.client_evaluated() else threading.Lock()
+
     # Definition of the routes. Put them into their own file. See also
     # Flask Blueprints: http://flask.pocoo.org/docs/latest/blueprints
 
     @app.route("/async-name/<name>")
     async def async_name_arg(name):
-        ctx = await fh_config.new_context().user_key(name).build()
-        if ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag:
-            return "HELLO WORLD"
-        else:
-            return "hello world"
+        with context_lock:
+            ctx = await fh_config.new_context().user_key(name).build()
+            uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+        return "HELLO WORLD" if uppercase else "hello world"
 
     @app.route("/name/<name>")
     def name_arg(name):
-        if fh_config.new_context().user_key(name).build_sync().feature('FEATURE_TITLE_TO_UPPERCASE').get_flag:
-            return "HELLO WORLD"
-        else:
-            return "hello world"
+        with context_lock:
+            ctx = fh_config.new_context().user_key(name).build_sync()
+            uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+        return "HELLO WORLD" if uppercase else "hello world"
 
 
     # not with a server evaluated key: every client would get the values for this server's own context
@@ -210,12 +216,13 @@ def create_app(config=None):
         return new_title
 
     def todo_list(user: str) -> Response:
-        ctx = fh_config.new_context().user_key(user).build_sync()
         todos = user_todos(user)
         new_todos = []
 
-        for todo in todos:
-            new_todos.append(Todo(todo.todo_id, process_title(ctx, todo.title), todo.resolved).to_dict())
+        with context_lock:
+            ctx = fh_config.new_context().user_key(user).build_sync()
+            for todo in todos:
+                new_todos.append(Todo(todo.todo_id, process_title(ctx, todo.title), todo.resolved).to_dict())
 
         return jsonify(new_todos)
 

@@ -31,6 +31,38 @@ CONNECT_INTERVAL_ENV = "FEATUREHUB_CONNECT_INTERVAL"
 # only when neither FEATUREHUB_CONNECT_TYPE nor FEATUREHUB_CONNECT_INTERVAL is set
 LEGACY_POLL_INTERVAL_ENV = "FEATUREHUB_POLL_INTERVAL"
 
+# a store that an init() is attaching, or has attached
+class _Attachment:
+    def __init__(self, store: FeatureStore):
+        self.store = store
+        # its attach() has ended, whichever way
+        self._ended = threading.Condition()
+        self._has_ended = False
+        # it was cancelled, or ran out of time, before it had finished
+        self.interrupted = False
+
+    def end(self, interrupted: bool = False):
+        with self._ended:
+            self.interrupted = interrupted
+            self._has_ended = True
+            self._ended.notify_all()
+
+    # waits on another thread, which is let go if this is cancelled
+    async def wait(self):
+        abandoned = False
+
+        def wait():
+            with self._ended:
+                self._ended.wait_for(lambda: self._has_ended or abandoned)
+        try:
+            await asyncio.to_thread(wait)
+        except asyncio.CancelledError:
+            with self._ended:
+                abandoned = True
+                self._ended.notify_all()
+            raise
+
+
 _CONNECT_TYPES = ('active', 'passive', 'streaming')
 
 
@@ -126,7 +158,7 @@ class FeatureHubConfig:
     # features_url, instead of edge_url and api_keys, gets the features from your own server's feature snapshots
     # (feature-snapshot-protocol.yaml) rather than FeatureHub. it is polled (use_polling_edge_service(), or
     # FEATUREHUB_CONNECT_TYPE and FEATUREHUB_CONNECT_INTERVAL), never streamed. with send_context it sends each context
-    # as query parameters, and the server evaluates the features for it (one context per config, as with a server
+    # as query parameters, and the server evaluates the features for it (only ever one user and context, as with a server
     # evaluated key); without it (the default) the features come with their strategies and are evaluated locally
     def __init__(self, edge_url: Optional[str] = None, api_keys: Optional[List[str]] = None,
                  repository: typing.Optional[InternalFeatureRepository] = None,
@@ -182,7 +214,7 @@ class FeatureHubConfig:
         self._headers = dict(headers) if headers else {}
         self._repository = repository if repository is not None else FeatureHubRepository()
         self._stores: List[FeatureStore] = []
-        self._attached_stores: List[FeatureStore] = []
+        self._attachments: List[_Attachment] = []
         # the store that supplies a read-only config's features, else None
         self._read_only_store: Optional[FeatureStore] = None
 
@@ -305,26 +337,26 @@ class FeatureHubConfig:
         # ensure the repository exists
         self.repository()
 
-        with self._lock:
-            self._closed = False
-        target = self._store_target()
-        for store in self._ordered_stores():
-            with self._lock:
-                if any(store is s for s in self._attached_stores):  # init() was called before, or by another thread
-                    continue
-                self._attached_stores.append(store)
-            try:
-                await store.attach(target)
-            except Exception:
-                with self._lock:
-                    self._attached_stores = [s for s in self._attached_stores if s is not store]
-                log.exception("failed to attach feature store %s, carrying on without it", type(store).__name__)
-
-        # the time includes starting: a server that accepts the first request and never answers can't hold it up
+        # the time includes attaching the stores, and starting: a Redis that doesn't answer, or a server that accepts the
+        # first request and never answers it, can't hold it up
         started = time.monotonic()
 
         def remaining() -> Optional[float]:
             return None if wait_for_ready is None else max(started + wait_for_ready - time.monotonic(), 0)
+
+        tell_listeners = None
+        with self._lock:
+            if self._closed:
+                # a rejected key, or a stale environment, was the last connection's
+                new_connection = getattr(self._repository, 'new_connection', None)
+                tell_listeners = new_connection() if new_connection is not None else None
+            self._closed = False
+        if tell_listeners is not None:
+            tell_listeners()
+
+        target = self._store_target()
+        for store in self._ordered_stores():
+            await self._attach(store, target, remaining)
 
         try:
             await self._start(remaining())
@@ -346,12 +378,61 @@ class FeatureHubConfig:
 
         return self
 
+    # attaches a store, or waits for another init() that is doing so: the stores' features come before the connection's.
+    # only waits for as long as is left
+    async def _attach(self, store: FeatureStore, target: FeatureStoreTarget,
+                      remaining: Callable[[], Optional[float]]):
+        while True:
+            with self._lock:
+                other = next((a for a in self._attachments if a.store is store), None)
+                if other is None:
+                    attachment = _Attachment(store)
+                    self._attachments.append(attachment)
+            if other is None:
+                await self._attach_store(attachment, target, remaining())
+                return
+            try:
+                async with asyncio.timeout(remaining()):
+                    await other.wait()
+            except TimeoutError:
+                return
+            if not other.interrupted:
+                return
+
+    async def _attach_store(self, attachment: _Attachment, target: FeatureStoreTarget, timeout: Optional[float]):
+        name = type(attachment.store).__name__
+        attached = interrupted = False
+        try:
+            async with asyncio.timeout(timeout) as limit:
+                await attachment.store.attach(target)
+            attached = True
+        except asyncio.CancelledError:
+            interrupted = True
+            raise
+        except Exception as err:
+            if isinstance(err, TimeoutError) and limit.expired():
+                interrupted = True
+                log.warning("feature store %s has not answered yet, carrying on without waiting for it", name)
+            else:
+                log.exception("failed to attach feature store %s, carrying on without it", name)
+        finally:
+            with self._lock:
+                closed = attachment not in self._attachments
+                if not attached and not closed:  # so the next init() tries again
+                    self._attachments.remove(attachment)
+                # closed meanwhile, unless it has been started again and that is attaching it
+                close = closed and not any(a.store is attachment.store for a in self._attachments)
+            attachment.end(interrupted)
+            if close:
+                self._close_store(attachment.store)
+
     # starts getting features, giving up waiting (but not the request) after `timeout` seconds
     async def _start(self, timeout: Optional[float]):
         edge = self.get_or_create_edge_service()
         try:
             async with asyncio.timeout(timeout) as limit:
-                await edge.poll()
+                # polling joins a request that is already being made
+                await (edge.start() if isinstance(edge, PollingEdgeService) else edge.poll())
         except TimeoutError:
             if not limit.expired():  # the edge service's own
                 raise
@@ -506,12 +587,16 @@ class FeatureHubConfig:
 
     def _close_stores(self):
         with self._lock:
-            self._attached_stores = []
+            self._attachments = []
         for store in self._ordered_stores():
-            try:
-                store.close()
-            except Exception:
-                log.exception("failed to close feature store %s", type(store).__name__)
+            self._close_store(store)
+
+    @staticmethod
+    def _close_store(store: FeatureStore):
+        try:
+            store.close()
+        except Exception:
+            log.exception("failed to close feature store %s", type(store).__name__)
 
     # stops getting features and closes the stores. the last features can still be read, but nothing connects again (not a
     # read, nor building a context) unless init() is called

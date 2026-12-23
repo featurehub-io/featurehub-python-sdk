@@ -460,11 +460,18 @@ def wire_value(value: Any) -> str:
             return 'NaN'
         if math.isinf(value):
             return 'Infinity' if value > 0 else '-Infinity'
-        return str(int(value)) if value.is_integer() and abs(value) < 1e21 else repr(value)
+        # repr has the same digits as JavaScript, but it uses an exponent for other sizes, and pads it
+        if value == 0:
+            return '0'
+        if 1e-6 <= abs(value) < 1e21:
+            digits = format(Decimal(repr(value)), 'f')
+            return digits.rstrip('0').rstrip('.') if '.' in digits else digits
+        digits, exponent = repr(value).split('e')
+        return f"{digits}e{int(exponent):+d}"
     if isinstance(value, Decimal):
         if not value.is_finite():
             return wire_value(float(value))
-        return str(int(value)) if value == value.to_integral_value() else str(value)
+        return str(int(value)) if value == value.to_integral_value() else wire_value(float(value))
     if isinstance(value, datetime):
         # UTC to the second (any fraction dropped); a naive datetime is UTC, never local time
         return format_date_time(value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc))
@@ -569,7 +576,7 @@ class ServerEvalFeatureContext(ClientContext):
         current = edge.context_header
 
         try:
-            if new_header == (current or ''):
+            if new_header == (current or '') and edge.same_attributes(wire_attributes(self._attributes)):
                 await edge.same_context()  # its features may still be on their way, or have failed to come
             else:
                 edge.context_header = new_header

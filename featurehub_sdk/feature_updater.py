@@ -14,7 +14,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 import urllib3
 
-from featurehub_sdk.edge_service import _request_headers
+from featurehub_sdk.edge_service import _request_headers, _request_within
 
 log = logging.getLogger('featurehub_sdk')
 
@@ -115,8 +115,8 @@ class FeatureUpdater:
         body = self.body(value, update_value, lock)
         headers = _request_headers(self._headers, {'Content-Type': 'application/json'})
         try:
-            resp = self._http.request('PUT', self.url(feature_key), body=json.dumps(body).encode('utf-8'),
-                                      headers=headers, timeout=self._timeout, retries=False)
+            resp = _request_within(self._http, self._timeout, 'PUT', self.url(feature_key),
+                                   body=json.dumps(body).encode('utf-8'), headers=headers, retries=False)
         except Exception as err:  # a network error or a timeout
             log.warning("failed to update featurehub feature %s: %s", feature_key, err)
             return FeatureUpdateResult(FeatureUpdateOutcome.FAILED)

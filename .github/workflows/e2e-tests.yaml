@@ -9,6 +9,9 @@ name: e2e-tests
 # for approval, or failing, never blocks a merge, as long as `e2e-tests` is not added to the required checks of a
 # branch protection rule or ruleset (only checks named there are enforced). A newer push cancels a run still waiting.
 #
+# A pull request from a fork is skipped, as GitHub doesn't give it the secret below: run it by hand (workflow_dispatch) on
+# a branch of this repository with the same commits.
+#
 # Setup (once): Settings -> Environments -> New environment `e2e`, tick "Required reviewers" and add who may approve;
 # and add the `GHCR_TOKEN` secret (read access to the FeatureHub packages) to the repository or the environment.
 on:
@@ -28,6 +31,7 @@ concurrency:
 jobs:
   e2e:
     name: e2e-tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # the environment's required reviewers must approve each run before it starts
     environment: e2e
     runs-on: ubuntu-latest

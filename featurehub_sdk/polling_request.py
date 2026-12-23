@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional
 import urllib3
 
 from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _no_retries, _request_headers, \
-    minimum_server_poll_interval
+    _request_within, minimum_server_poll_interval
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.version import sdk_version
 
@@ -33,6 +33,8 @@ class FetchResult:
     # in seconds, or None if it asked for none. only meaningful with features
     poll_interval: Optional[int] = None
     status: Optional[int] = None
+    # which of the request's contexts it was sent for (its context_number then)
+    context_number: int = 0
 
 
 # one GET of the features from FeatureHub Edge (featurehub-protocol.yaml featurehub_edge.polling): the URL, the
@@ -54,6 +56,8 @@ class PollingRequest:
         self._context: Optional[str] = None
         self._sha_context: Optional[str] = None
         self._etag: Optional[str] = None
+        # how many times the context has changed
+        self._context_number = 0
         self._timeout = _env_seconds('FEATUREHUB_POLLING_REQ_TIMEOUT', self.TIMEOUT)
         self._http = urllib3.PoolManager(retries=_no_retries())
 
@@ -72,7 +76,13 @@ class PollingRequest:
             self._context = header
             self._sha_context = sha256(header.encode('utf-8')).hexdigest() if header else None
             self._etag = None
+            self._context_number += 1
             return True
+
+    @property
+    def context_number(self) -> int:
+        with self._lock:
+            return self._context_number
 
     # the x-featurehub header sent, or None if no context has been set
     @property
@@ -80,18 +90,20 @@ class PollingRequest:
         with self._lock:
             return self._context
 
-    # whether the context is still the one a request was made for
-    def _same_context(self, context: Optional[str]) -> bool:
-        with self._lock:
-            return self._context == context
 
     # fetches the features once. wanted() is asked once the response arrives: if it says no (polling was closed while
     # the request was in flight), nothing is applied
     def fetch(self, wanted: Callable[[], bool]) -> FetchResult:
         with self._lock:
-            context = self._context
+            context, number = self._context, self._context_number
             sha_context = "0" if self._sha_context is None else self._sha_context
             etag = self._etag
+        result = self._fetch(wanted, context, number, sha_context, etag)
+        result.context_number = number
+        return result
+
+    def _fetch(self, wanted: Callable[[], bool], context: Optional[str], number: int, sha_context: str,
+               etag: Optional[str]) -> FetchResult:
         url = self.url(sha_context)
 
         log.debug("polling %s", url)
@@ -106,12 +118,12 @@ class PollingRequest:
         headers = _request_headers(self._headers, sdk_headers)
 
         try:
-            resp = self._http.request(method='GET', url=url, headers=headers, timeout=self._timeout)
+            resp = _request_within(self._http, self._timeout, method='GET', url=url, headers=headers)
             log.debug("polling status %s", resp.status)
 
             # closed while the request was in flight, or the context changed: these features are for a context that
             # is no longer wanted, and applying them would serve them as the new context's
-            if not wanted() or not self._same_context(context):
+            if not wanted() or self.context_number != number:
                 return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
 
             if resp.status == 200 or resp.status == 236:
@@ -120,10 +132,12 @@ class PollingRequest:
                 # only keep the etag once the body has been processed, otherwise a bad body would be followed by
                 # 304s for that etag and the features would never be fetched again. it belongs to the context it was
                 # fetched for, so it isn't kept if the context changed while the request was in flight
-                if 'etag' in resp.headers:
-                    with self._lock:
-                        if self._context == context:
-                            self._etag = resp.headers['etag']
+                with self._lock:
+                    superseded = self._context_number != number
+                    if 'etag' in resp.headers and not superseded:
+                        self._etag = resp.headers['etag']
+                if superseded:  # while they were being applied, so they are not the features of the context wanted now
+                    self._repository.not_ready()
 
                 # Cache-Control is for HTTP caches in front of Edge, never a polling interval: it is not read
                 return FetchResult(FetchOutcome.STALE if resp.status == 236 else FetchOutcome.FEATURES,
@@ -157,12 +171,13 @@ class PollingRequest:
         features = []
         intervals = []
         for environment in data:
-            if not environment:
+            if environment is None:
                 continue
-            # features absent or null means none
-            if not isinstance(environment, dict) or not isinstance(environment.get('features') or [], list):
+            # features absent or null means none. nothing else but a list does: taking it for one would remove them all
+            found = environment.get('features') if isinstance(environment, dict) else False
+            if found is not None and not isinstance(found, list):
                 raise ValueError("expected each environment to have a list of features")
-            features.extend(environment.get('features') or [])
+            features.extend(found or [])
             interval = environment.get('pollInterval')
             if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not float(interval).is_integer():
                 continue

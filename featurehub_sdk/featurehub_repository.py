@@ -5,7 +5,8 @@ from typing import Any, Callable, Optional, List, Dict, Tuple
 
 from featurehub_sdk.client_context import InternalFeatureRepository, ClientContext, Applied, RolloutStrategy, \
     Readiness, map_evaluation_context
-from featurehub_sdk.feature_snapshot import FeatureSnapshot, features_sha, snapshot_sha, etag_for
+from featurehub_sdk.feature_snapshot import FeatureSnapshot, are_strategies, features_sha, is_version, \
+    snapshot_sha, etag_for
 from featurehub_sdk.client_context import x_featurehub_header
 from featurehub_sdk.feature_store import SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, STORE_SOURCES, FeaturesReceived, FeatureReceived, FeatureDeleted, \
     RawFeatureUpdate
@@ -38,12 +39,12 @@ def _another_feature(held: dict, incoming: dict) -> bool:
 _EVALUATED_FIELDS = ('id', 'key', 'l', 'version', 'type', 'fp', 'environmentId')
 
 
-# whether it has what a feature must have: without a key, a version and a type it isn't one
+# whether it has what a feature must have: without a key, a version and a type it isn't one, and with strategies that
+# aren't any it can't be evaluated
 def _is_valid(feature: Any) -> bool:
     if not isinstance(feature, dict) or not feature.get('key') or not feature.get('type'):
         return False
-    version = feature.get('version')
-    return isinstance(version, (int, float)) and not isinstance(version, bool)
+    return is_version(feature.get('version')) and are_strategies(feature.get('strategies'))
 
 
 # the valid features of a full set, one for each key. a key is there twice, with different ids, if several API keys'
@@ -136,11 +137,12 @@ class FeatureHubRepository(InternalFeatureRepository):
             after = self._readiness
             changes, self._changes = self._changes, []
             self._raw_updates_in_flight += in_flight
+            # those told are the ones there now: one added later is given the readiness as it is by then
+            readiness_listeners = list(self._readiness_listeners) if broadcast or after != before else []
         try:
             # listeners are called once the change is complete, outside the lock, so they see a consistent repository.
             # readiness first: a listener told the connection failed can rely on readiness already being Stale or Failed
-            if broadcast or after != before:
-                self.__call_listeners(self._readiness_listeners, after)
+            self.__call_listeners(readiness_listeners, after)
             for listeners in events:
                 self.__call_listeners(listeners)
             self.__tell_changes(changes, status != 'features' or had_features)
@@ -200,7 +202,7 @@ class FeatureHubRepository(InternalFeatureRepository):
             if self._connection_failed:
                 return False
             self._connection_failed = True
-            events.append(self._connection_failed_listeners)
+            events.append(list(self._connection_failed_listeners))
             if not self._had_features:
                 if self._readiness == Readiness.NotReady:
                     self._readiness = Readiness.Failed
@@ -240,17 +242,33 @@ class FeatureHubRepository(InternalFeatureRepository):
             changed = self._readiness == Readiness.Ready
             if changed:
                 self._readiness = Readiness.Stale
-        if changed:
-            self.__call_listeners(self._readiness_listeners, Readiness.Stale)
-        self.__call_listeners(self._environment_stale_listeners)
+            readiness_listeners = list(self._readiness_listeners) if changed else []
+            listeners = list(self._environment_stale_listeners)
+        self.__call_listeners(readiness_listeners, Readiness.Stale)
+        self.__call_listeners(listeners)
+
+    # for a config that is started again after it was closed: its new connection hasn't failed, nor said that the
+    # environment is stale, so features from it can make the repository Ready again. the features held stay. returns
+    # what tells the listeners, if readiness changed
+    def new_connection(self) -> Callable[[], None]:
+        with self._lock:
+            self._connection_failed = self._environment_stale = False
+            changed = self._readiness == Readiness.Failed
+            if changed:
+                self._readiness = Readiness.NotReady
+            listeners = list(self._readiness_listeners) if changed else []
+        return lambda: self.__call_listeners(listeners, Readiness.NotReady)
 
     # listener is called with the new readiness whenever it changes, and each time a full set of features leaves it
     # Ready. it is called at once with the current readiness. returns a function that removes the listener
     def register_readiness_listener(self, listener: ReadinessListener) -> Callable[[], None]:
-        with self._lock:
-            current = self._readiness
-        remove = self.__add_listener(self._readiness_listeners, listener)
-        self.__call_listener(listener, current)
+        with self._lock:  # in one step, so no change is missed in between
+            remove = self.__add_listener(self._readiness_listeners, listener)
+            told = self._readiness
+        self.__call_listener(listener, told)
+        while told != self._readiness:  # it changed meanwhile, and may have been told of that first
+            told = self._readiness
+            self.__call_listener(listener, told)
         return remove
 
     # listener is called once, when the connection updating the repository permanently fails (e.g. the API key was
@@ -282,9 +300,9 @@ class FeatureHubRepository(InternalFeatureRepository):
         return self._readiness
 
     def __add_event_listener(self, listeners: list, listener: EventListener, happened: Callable[[], bool]):
-        with self._lock:
+        with self._lock:  # in one step, so it is told exactly once
             already = happened()
-        remove = self.__add_listener(listeners, listener)
+            remove = self.__add_listener(listeners, listener)
         if already:
             self.__call_listener(listener)
         return remove
@@ -426,8 +444,8 @@ class FeatureHubRepository(InternalFeatureRepository):
             changed = self._readiness == Readiness.Ready
             if changed:
                 self._readiness = Readiness.Stale
-        if changed:
-            self.__call_listeners(self._readiness_listeners, Readiness.Stale)
+            listeners = list(self._readiness_listeners) if changed else []
+        self.__call_listeners(listeners, Readiness.Stale)
 
     # interceptors are consulted in the order they were registered. one registered with allow_lock_override=False is
     # skipped for a locked feature
