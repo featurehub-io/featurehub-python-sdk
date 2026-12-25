@@ -163,8 +163,8 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.22.0, feature-snapshot-protocol.yaml 2.5.0, feature-store.yaml 1.11.0
-          and rollout-strategies.yaml 2.1.4:
+        - aligned with featurehub-protocol.yaml 1.23.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.12.0
+          and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
               signing out included. Nothing is requested and the features stay as they were. Close the config and create
@@ -173,18 +173,20 @@
               until it arrives single updates don't change what is held. A listener that changes the context is safe
             - a store's copy of a feature that FeatureHub has since renamed, or given another type, no longer undoes that
             - nothing logged, and no error, has a URL's query, user or password, an API key, a user's context or a
-              feature's value in it, what urllib3 logs about the SDK's requests included
+              feature's value in it, what urllib3 logs about the SDK's requests included. Of an error that a server answers
+              with only the status, or Redis's error code, is logged
             - with a polling interval of 0, `init(wait_for_ready=...)` fails as soon as its only request does. With
               passive polling it asks again once an interval while it waits
             - polling works in a process forked from one that had started it (`build()` hung, and `init()` made no
-              request)
+              request). The README says to create the config in each worker of a server that forks
             - the Redis store: a set with nothing valid in it is ignored rather than removing every feature, a refresh
               keeps FeatureHub's renames, a full set removes features that could not be written earlier and keeps the
               newer version of one it is out of date for, and the first read that succeeds after Redis was unreachable
-              writes what FeatureHub has sent
+              writes what FeatureHub has sent. A newer single feature that came before the first full set is kept
             - a store that is already another config's is refused, with a `FeatureStoreRefusedError` that is logged, and
               a config closes only the stores that attached to it
-            - a local YAML store is ignored, with a warning, once FeatureHub has sent its features
+            - a local YAML store is ignored, with a warning, once FeatureHub has sent its features, or a
+              read-only config's shared store has loaded its own
             - an application's own If-None-Match header is never sent to a `features_url`
         - aligned with featurehub-protocol.yaml 1.13.1, feature-snapshot-protocol.yaml 2.4.1, feature-store.yaml 1.5.3 and
           rollout-strategies.yaml 2.1.2:

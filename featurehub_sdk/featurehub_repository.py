@@ -195,6 +195,8 @@ class FeatureHubRepository(InternalFeatureRepository):
         self._changes: List[Tuple[str, bool]] = []
         # FeatureHub has sent a full set: at all, and for the current context
         self._featurehub_sent = False
+        # a read-only config's shared store, its only source, has given its features
+        self._only_source_sent = False
         self._featurehub_current = False
         # the context has changed, and what is held is still the previous one's
         self._awaiting_context = False
@@ -212,11 +214,13 @@ class FeatureHubRepository(InternalFeatureRepository):
         # out of date, and a single feature may be a late update to the old one, so there the versions decide
         # (featurehub-protocol.yaml repository.update_rule_other_feature)
         replaces = _another_feature if source not in STORE_SOURCES else _never
-        # a local file's features are for before FeatureHub's: as a full set they would now remove all of those that are
-        # not in the file (feature-store.yaml yaml.store.after_featurehub)
-        ignored = (lambda: self._featurehub_sent) if source == SOURCE_LOCAL_YAML_STORE else None
+        # a local file's features are for before FeatureHub's, or a read-only config's shared store's: as a full set they
+        # would now remove all of those that are not in the file (feature-store.yaml yaml.store.after_featurehub)
+        ignored = (lambda: self._featurehub_sent or self._only_source_sent) \
+            if source == SOURCE_LOCAL_YAML_STORE else None
         if not self.__notify(status, data, source, ignored, replaces):
-            log.warning("ignoring the local yaml file's features, as FeatureHub has sent its own")
+            log.warning("ignoring the local yaml file's features, as %s", "FeatureHub has sent its own"
+                        if self._featurehub_sent else "the shared store's have been loaded")
 
     # as notify(), for FeatureHub's own notifications, unless superseded() says that they are no longer wanted: asked and
     # applied in one step. it is called holding the lock, so it must only look. returns whether it was applied
@@ -356,6 +360,8 @@ class FeatureHubRepository(InternalFeatureRepository):
             self._awaiting_context = False
             if source not in STORE_SOURCES:
                 self._featurehub_sent = self._featurehub_current = True
+            elif replaces is _always:
+                self._only_source_sent = True
             if self._readiness == Readiness.NotReady:
                 self._readiness = Readiness.Ready
             elif self._readiness == Readiness.Stale and not (self._connection_failed or self._environment_stale):

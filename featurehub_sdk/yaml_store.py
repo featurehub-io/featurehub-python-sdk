@@ -65,7 +65,10 @@ def read_flag_values(filename: str) -> Optional[Dict[str, Any]]:
         return None
     # ValueError: an impossible date, or not UTF-8. RecursionError: nested too deeply
     except (OSError, yaml.YAMLError, ValueError, RecursionError) as err:
-        log.error("failed to read featurehub local yaml file %s: %s", filename, err)
+        # its text can quote a value
+        mark = getattr(err, 'problem_mark', None)
+        log.error("failed to read featurehub local yaml file %s: %s%s", filename, type(err).__name__,
+                  f" at line {mark.line + 1}" if mark is not None else '')
         return None
     values = data.get('flagValues') if isinstance(data, dict) else None
     if not isinstance(values, dict):

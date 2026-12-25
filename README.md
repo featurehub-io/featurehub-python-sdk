@@ -397,6 +397,13 @@ async def async_name_arg(name):
 The examples above, which build a new context for each request, are for **Client Evaluated** keys: each context is
 evaluated locally, so any number of threads and users can have their own contexts at the same time.
 
+#### Servers that fork
+
+Polling, streaming and the feature stores each use a thread and a connection. Neither can be shared with a forked process,
+so with a server that forks (Gunicorn or uWSGI with preloading, Celery) create the `FeatureHubConfig` and its stores in
+each worker, after the fork: in Gunicorn's `post_fork` hook, for example. Otherwise a worker can go on using the features
+it was forked with.
+
 #### Server Evaluated API Keys: one user, one config, one context
 
 **A Server Evaluated key is for one user, with one `FeatureHubConfig` and one context. Never, ever use one for more
@@ -521,8 +528,8 @@ If Redis can't be reached, the store logs it and your application carries on wit
 the features (it is flushed, for example), the next update from FeatureHub writes them all again. Only FeatureHub's own
 features are written to Redis, not those of another store.
 
-The store has a thread of its own, which does not survive a fork: with a server that forks (Gunicorn or uWSGI with
-preloading), create the config and the store in each worker, after the fork.
+The store has a thread of its own, which does not survive a fork: create it in each worker (see
+[Servers that fork](#servers-that-fork)).
 
 A store belongs to the one config that attached it. Given to a second config, it is refused: that is logged, the second
 config carries on without it, and closing that config leaves the store working for the first.

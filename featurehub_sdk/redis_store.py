@@ -42,6 +42,20 @@ _STOP = object()
 _REFRESH = object()
 
 
+# the codes of Redis errors that redis-py has no class for
+_ERROR_CODES = ('WRONGTYPE', 'MISCONF', 'NOREPLICAS', 'BUSY', 'UNKILLABLE', 'NOTBUSY', 'UNBLOCKED')
+
+
+# what may be logged of an error: its kind and, for one that Redis answered with, its code. the text can repeat the
+# command Redis was sent, password included (featurehub-protocol.yaml featurehub_edge.request_url.in_logs). redis-py
+# leaves the code out of the text if it is ERR
+def _redis_error(err: Optional[BaseException]) -> str:
+    if type(err) is not redis.ResponseError:
+        return _error_kind(err)
+    code = str(err).split(' ')[0]
+    return f"{_error_kind(err)} {code if code in _ERROR_CODES else 'ERR'}"
+
+
 def _version(feature: dict) -> int:
     version = feature.get('version')
     return version if isinstance(version, (int, float)) and not isinstance(version, bool) else -1
@@ -294,6 +308,10 @@ class RedisFeatureStore(FeatureStore):
         if update.source != SOURCE_FEATUREHUB:
             return
         with self._updates:
+            if self._known is None and isinstance(update, FeaturesReceived):
+                # single features that came before the first full set are this process's too (feature-store.yaml
+                # redis_store.on_update.before_a_full_set)
+                self._known = list(self._sent.values())
             before = self._known or []
             if isinstance(update, FeatureReceived) and not _is_feature(update.feature):
                 return
@@ -326,7 +344,7 @@ class RedisFeatureStore(FeatureStore):
         try:
             self._start()
         except Exception as err:
-            log.error("failed to read features from redis, carrying on without them: %s", _error_kind(err))
+            log.error("failed to read features from redis, carrying on without them: %s", _redis_error(err))
         with self._loading:
             self._loaded = True
             self._attached = not self._closing.is_set()
@@ -347,7 +365,7 @@ class RedisFeatureStore(FeatureStore):
                 try:
                     self.refresh()
                 except Exception as err:
-                    log.error("failed to refresh features from redis: %s", _error_kind(err))
+                    log.error("failed to refresh features from redis: %s", _redis_error(err))
                 continue
             self._handle(item)
 
@@ -545,7 +563,7 @@ class RedisFeatureStore(FeatureStore):
                 error = err
                 if self._closing.is_set():
                     break
-        log.error("gave up writing features to redis: %s", _error_kind(error))
+        log.error("gave up writing features to redis: %s", _redis_error(error))
         return False
 
     # merges incoming into what Redis holds, without the removed ids or the deleted feature. returns False if there is

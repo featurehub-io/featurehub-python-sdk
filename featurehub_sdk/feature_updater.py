@@ -116,6 +116,8 @@ class FeatureUpdater:
             log.warning("failed to update featurehub feature %s: %s", _loggable_key(feature_key), _error_kind(err))
             return FeatureUpdateResult(FeatureUpdateOutcome.FAILED)
         outcome = _OUTCOMES.get(resp.status, FeatureUpdateOutcome.FAILED)
+        log.debug("featurehub answered the update of feature %s with status %s", _loggable_key(feature_key),
+                  resp.status)
         retry_after = _retry_after(resp.headers.get('retry-after')) \
             if outcome == FeatureUpdateOutcome.UNAVAILABLE else None
         return FeatureUpdateResult(outcome, resp.status, retry_after)
