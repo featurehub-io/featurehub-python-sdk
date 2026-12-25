@@ -12,15 +12,17 @@ import logging
 import queue
 import threading
 import time
-from typing import AbstractSet, Dict, List, Optional, Tuple
+from collections import deque
+from typing import AbstractSet, Deque, Dict, List, Mapping, Optional, Tuple
 
 try:
     import redis
 except ImportError as e:  # pragma: no cover - only without the extra
     raise ImportError("featurehub_sdk.redis_store needs redis-py: install featurehub-sdk[redis]") from e
 
+from featurehub_sdk.edge_service import _error_kind, _error_trace
 from featurehub_sdk.feature_snapshot import features_sha, is_version
-from featurehub_sdk.feature_store import FeatureStore, FeatureStoreTarget, SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, \
+from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, \
     FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
 
 log = logging.getLogger('featurehub_sdk')
@@ -70,6 +72,21 @@ def _merge(incoming: List[dict], stored: List[dict], removed: AbstractSet[str] =
     return list(merged.values())
 
 
+# known with one of FeatureHub's updates applied. a full set can be out of date for a feature (from a cache, say): the
+# repository then keeps the newer version it holds, and so does this (feature-store.yaml
+# redis_store.on_update.full_set_with_older). one with another key has been renamed, and is taken from the set
+def _with_update(known: Optional[List[dict]], update: RawFeatureUpdate) -> Optional[List[dict]]:
+    if isinstance(update, FeaturesReceived):
+        held = {(f['id'], f['key']): f for f in known or []}
+        features = [f for f in update.features if _is_feature(f)]
+        return [max(held.get((f['id'], f['key']), f), f, key=_version) for f in features]
+    if known is None:
+        return None
+    if isinstance(update, FeatureReceived):
+        return _merge([update.feature], known) if _is_feature(update.feature) else known
+    return [f for f in known if not _is_same(f, update.feature)]
+
+
 class RedisFeatureStore(FeatureStore):
     """keeps the repository's features in Redis, and loads the features other processes write there.
 
@@ -86,8 +103,13 @@ class RedisFeatureStore(FeatureStore):
         if refresh_interval is not None and not 0 < refresh_interval < float('inf'):
             raise ValueError(f"refresh_interval must be more than 0 seconds, not {refresh_interval!r}")
         self._owns_client = client is None
-        self._client = client if client is not None else redis.Redis.from_url(
-            url or 'redis://localhost:6379', socket_connect_timeout=_SOCKET_TIMEOUT, socket_timeout=_SOCKET_TIMEOUT)
+        if client is None:
+            try:
+                client = redis.Redis.from_url(url or 'redis://localhost:6379', socket_connect_timeout=_SOCKET_TIMEOUT,
+                                              socket_timeout=_SOCKET_TIMEOUT)
+            except ValueError:  # its error can have the URL in it, and so its password
+                raise ValueError("the redis url is not valid") from None
+        self._client = client
         self._prefix = prefix
         self._backoff = backoff
         self._retry_update_count = retry_update_count
@@ -116,14 +138,24 @@ class RedisFeatureStore(FeatureStore):
         # the features this process has, whether or not they reached Redis: None until there is a full set, from
         # FeatureHub or loaded from Redis (feature-store.yaml redis_store.known_features)
         self._known: Optional[List[dict]] = None
-        # how many of FeatureHub's updates are waiting to be written
-        self._waiting = 0
+        # known has been a full set from FeatureHub, not only one loaded from Redis
+        self._known_from_featurehub = False
+        # FeatureHub's updates that are waiting to be written, the one being written included
+        self._waiting: Deque[RawFeatureUpdate] = deque()
+        # the features as FeatureHub last sent them, by id: a stored copy at the same version may be from before a rename
+        # or a change of type (feature-store.yaml redis_store.refresh_keeps_renames)
+        self._sent: Dict[str, dict] = {}
         # what FeatureHub sent whose write was given up, which a refresh must not undo (feature-store.yaml
         # redis_store.write_given_up): features, and the ids of removed ones with the version last seen
         self._unwritten: List[dict] = []
         self._unremoved: Dict[str, float] = {}
         # features read before there was a full set were not given to the repository, as an update was on its way
         self._refresh_soon = False
+        # what Redis holds has been read, and compared with what FeatureHub had sent before that
+        # (feature-store.yaml redis_store.attach.like_attaching)
+        self._caught_up = False
+        # the first of _waiting is being written
+        self._applying = False
 
         self._attached = False
         self._reachable = False
@@ -150,22 +182,23 @@ class RedisFeatureStore(FeatureStore):
 
     async def attach(self, target: FeatureStoreTarget) -> None:
         if self._closing.is_set():
-            log.error("a closed redis feature store can't be attached again: create a new one")
-            return
+            raise FeatureStoreRefusedError("a closed redis feature store can't be attached again: create a new one")
         if not target.api_key:
-            log.error("the redis feature store needs an API key, as its keys are named by the environment: not "
-                      "attached")
-            return
+            raise FeatureStoreRefusedError("the redis feature store needs an API key, as its keys are named by the "
+                                           "environment: not attached")
         if not target.client_evaluated:
-            log.error("the redis feature store can't share the features of a server evaluated key (evaluated for one "
-                      "context): not attached")
-            return
+            raise FeatureStoreRefusedError("the redis feature store can't share the features of a server evaluated key "
+                                           "(evaluated for one context): not attached")
         if target.several_api_keys:
-            log.error("the redis feature store holds one environment's features, so it can't be used with several API "
-                      "keys: not attached")
-            return
+            raise FeatureStoreRefusedError("the redis feature store holds one environment's features, so it can't be "
+                                           "used with several API keys: not attached")
         with self._loading:
             started, self._starting = self._starting, True
+            if not started:
+                self._repository = target.repository
+        if self._repository is not target.repository:
+            raise FeatureStoreRefusedError("the redis feature store is another config's: create one for each config. not "
+                                           "attached")
         if not started:
             self._begin(target)
         await self._first_read()
@@ -173,7 +206,6 @@ class RedisFeatureStore(FeatureStore):
     # starts the store's thread, which reads the features first. it carries on if attach() is cancelled, and a second
     # attach() waits for the same read
     def _begin(self, target: FeatureStoreTarget):
-        self._repository = target.repository
         self._features_key = f"{self._prefix}_{target.environment_id}"
         self._sha_key = f"{self._features_key}_sha"
         if target.read_only:
@@ -263,22 +295,24 @@ class RedisFeatureStore(FeatureStore):
             return
         with self._updates:
             before = self._known or []
+            if isinstance(update, FeatureReceived) and not _is_feature(update.feature):
+                return
+            self._known = _with_update(self._known, update)
             if isinstance(update, FeaturesReceived):
-                self._known = [f for f in update.features if _is_feature(f)]
+                update = FeaturesReceived(self._known, update.source)
+                self._known_from_featurehub = True
                 self._unwritten = []
+                self._sent = {f['id']: f for f in self._known}
                 self._sent_again(self._known)
             elif isinstance(update, FeatureReceived):
-                if not _is_feature(update.feature):
-                    return
-                if self._known is not None:
-                    self._known = _merge([update.feature], self._known)
+                if _version(update.feature) >= _version(self._sent.get(update.feature['id'], {})):
+                    self._sent[update.feature['id']] = update.feature
                 self._sent_again([update.feature])
             elif isinstance(update, FeatureDeleted):
-                if self._known is not None:
-                    self._known = [f for f in self._known if not _is_same(f, update.feature)]
                 self._unwritten = [f for f in self._unwritten if not _is_same(f, update.feature)]
+                self._sent = {i: f for i, f in self._sent.items() if not _is_same(f, update.feature)}
             held = {f['id'] for f in self._known or []}
-            self._waiting += 1
+            self._waiting.append(update)
             # with what this process had that the update removes, which may be newer than what Redis has
             self._queue.put((update, [f for f in before if f['id'] not in held]))
 
@@ -292,7 +326,7 @@ class RedisFeatureStore(FeatureStore):
         try:
             self._start()
         except Exception as err:
-            log.error("failed to read features from redis, carrying on without them: %s", err)
+            log.error("failed to read features from redis, carrying on without them: %s", _error_kind(err))
         with self._loading:
             self._loaded = True
             self._attached = not self._closing.is_set()
@@ -313,15 +347,15 @@ class RedisFeatureStore(FeatureStore):
                 try:
                     self.refresh()
                 except Exception as err:
-                    log.error("failed to refresh features from redis: %s", err)
+                    log.error("failed to refresh features from redis: %s", _error_kind(err))
                 continue
             self._handle(item)
 
     def _handle(self, item):
         try:
             self._apply(*item)
-        except Exception:
-            log.exception("featurehub redis store failed")
+        except Exception as err:
+            log.error("featurehub redis store failed: %s", _error_trace(err))
         finally:
             self._queue.task_done()
 
@@ -348,9 +382,15 @@ class RedisFeatureStore(FeatureStore):
         try:
             features = json.loads(data)
         except ValueError:
-            log.error("ignoring unreadable features in redis key %s", self._features_key)
-            return None
-        return [f for f in features if _is_feature(f)] if isinstance(features, list) else None
+            features = None
+        if isinstance(features, list):
+            valid = [f for f in features if _is_feature(f)]
+            # entries with nothing valid among them are damage, not an empty set (feature-store.yaml repository_rules
+            # store-set-with-nothing-valid)
+            if valid or not features:
+                return valid
+        log.error("ignoring unreadable features in redis key %s", self._features_key)
+        return None
 
     # the sha and features in Redis, or None if there are none or they are the ones last seen
     def _read_if_new(self) -> Optional[Tuple[str, List[dict]]]:
@@ -376,12 +416,22 @@ class RedisFeatureStore(FeatureStore):
                 self._reachable = False
                 raise
             self._reachable = True
-            if stored is None or self._closing.is_set():
+            if self._closing.is_set():
+                return
+            if not self._caught_up:
+                with self._updates:
+                    if not self._known_from_featurehub:
+                        self._caught_up = True
+                    behind = self._known_from_featurehub and not self._waiting
+                if behind:  # attaching couldn't read Redis, and FeatureHub's full set came meanwhile
+                    self._write([])
+                    return
+            if stored is None:
                 return
             sha, features = stored
             self._last_features = features
             with self._updates:
-                current = _merge(self._unwritten, self._without_unremoved(features))
+                current = self._as_sent(_merge(self._unwritten, self._without_unremoved(features)))
             # not if FeatureHub has sent something since, which these would replace. writing that finds whether these
             # have anything the repository doesn't
             if self._repository.notify_stored_features(current, SOURCE_REDIS_STORE, lambda: self._is_waiting(current)):
@@ -415,7 +465,7 @@ class RedisFeatureStore(FeatureStore):
     # they are known: changed here, as no update can reach the repository in between
     def _is_waiting(self, features: List[dict]) -> bool:
         with self._updates:
-            if self._waiting > 0:
+            if self._waiting:
                 return True
             self._known = features
             return False
@@ -424,11 +474,20 @@ class RedisFeatureStore(FeatureStore):
     def _without_unremoved(self, features: List[dict]) -> List[dict]:
         return [f for f in features if f['id'] not in self._unremoved or _version(f) > self._unremoved[f['id']]]
 
+    # must be called holding self._updates. what FeatureHub has sent this process stays as it was sent, unless the stored
+    # copy is newer
+    def _as_sent(self, features: List[dict]) -> List[dict]:
+        return [self._sent[f['id']] if f['id'] in self._sent and _version(self._sent[f['id']]) == _version(f) else f
+                for f in features]
+
     # gone: the features this process had before the update which it removes
     def _apply(self, update: RawFeatureUpdate, gone: List[dict]):
         incoming: List[dict] = []
         removed: List[dict] = []  # as last seen
         deleted: Optional[dict] = None
+        # what this process had of FeatureHub's that a full set leaves out, by id: it goes even if another process stored
+        # it since, unless that one is newer, as it has then been made again
+        received: Dict[str, float] = {}
         with self._operation:
             last = self._last_features or []
             if isinstance(update, FeaturesReceived):
@@ -437,6 +496,8 @@ class RedisFeatureStore(FeatureStore):
                 incoming = [f for f in update.features if _is_feature(f)]
                 ids = {f['id'] for f in incoming}
                 removed = [f for f in last if f['id'] not in ids]
+                in_last = {f['id'] for f in last}
+                received = {f['id']: _version(f) for f in gone if f['id'] not in in_last}
             elif isinstance(update, FeatureReceived):
                 incoming = [update.feature]
             else:
@@ -445,12 +506,14 @@ class RedisFeatureStore(FeatureStore):
                 if deleted.get('id') is not None:
                     removed.append(deleted)
             self._removing = []
+            self._applying = True
             written = False
             try:
-                written = self._write(incoming, {f['id'] for f in removed}, deleted)
+                written = self._write(incoming, {f['id'] for f in removed}, deleted, received)
             finally:
+                self._applying = False
                 with self._updates:
-                    self._waiting -= 1
+                    self._waiting.popleft()
                     if not written:
                         self._remember_given_up(incoming, removed + gone + self._removing)
 
@@ -466,13 +529,13 @@ class RedisFeatureStore(FeatureStore):
     # tries until it succeeds: another process may write at the same time, or the connection drop. returns whether it
     # did: if not, a refresh must not undo the update (feature-store.yaml redis_store.write)
     def _write(self, incoming: List[dict], removed: AbstractSet[str] = frozenset(),
-               deleted: Optional[dict] = None) -> bool:
+               deleted: Optional[dict] = None, received: Mapping[str, float] = {}) -> bool:
         error: Optional[Exception] = None
         for attempt in range(self._retry_update_count):
             if attempt > 0:
                 self._closing.wait(self._backoff)
             try:
-                written = self._write_once(incoming, removed, deleted)
+                written = self._write_once(incoming, removed, deleted, received)
                 self._reachable = True
                 return written
             except redis.WatchError as err:  # another process wrote in between
@@ -482,17 +545,25 @@ class RedisFeatureStore(FeatureStore):
                 error = err
                 if self._closing.is_set():
                     break
-        log.error("gave up writing features to redis: %s", error)
+        log.error("gave up writing features to redis: %s", _error_kind(error))
         return False
 
     # merges incoming into what Redis holds, without the removed ids or the deleted feature. returns False if there is
     # nothing to merge it into yet, when it is not written
-    def _write_once(self, incoming: List[dict], removed: AbstractSet[str], deleted: Optional[dict]) -> bool:
+    def _write_once(self, incoming: List[dict], removed: AbstractSet[str], deleted: Optional[dict],
+                    received: Mapping[str, float]) -> bool:
         with self._client.pipeline() as pipe:
             pipe.watch(self._sha_key)
             current = pipe.get(self._sha_key)
             current = current.decode('utf-8') if isinstance(current, bytes) else current
             stored = self._read_features(pipe) if current else None
+            with self._updates:
+                if not self._caught_up and self._known_from_featurehub:
+                    # the first time Redis is read: as attaching does, with everything FeatureHub has sent
+                    incoming = _merge(incoming, self._known)
+                    known = {f['id'] for f in self._known}
+                    removed = removed | {f['id'] for f in stored or [] if f['id'] not in known}
+            removed = removed | {f['id'] for f in stored or [] if _version(f) <= received.get(f['id'], -1)}
             self._removing += [f for f in stored or []
                                if f['id'] in removed or (deleted is not None and _is_same(f, deleted))]
             with self._updates:
@@ -523,4 +594,11 @@ class RedisFeatureStore(FeatureStore):
         with self._updates:
             self._unwritten = [f for f in self._unwritten if versions.get(f['id'], -1) < _version(f)]
             self._unremoved = {}
+            self._caught_up = True
+            # what to write if Redis loses it: without what other processes removed, and with what they added. what
+            # FeatureHub has sent since still counts (feature-store.yaml redis_store.write.known_after_a_write)
+            known = self._as_sent(_merge(self._unwritten, to_write))
+            for update in list(self._waiting)[1 if self._applying else 0:]:
+                known = _with_update(known, update)
+            self._known = known
         return True

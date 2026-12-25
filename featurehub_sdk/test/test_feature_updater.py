@@ -30,12 +30,13 @@ class FeatureUpdaterTest(TestCase):
     # featurehub-protocol.yaml feature-update-request
     def test_the_request(self):
         self.updater.update('kwong pastry/1', 'mango')
-        args, kwargs, body = self._sent()
-        self.assertEqual(args, ('PUT', 'http://chago/edge/features/default/env/ling*orm/kwong%20pastry%2F1?shop=omu'))
+        _, kwargs, body = self._sent()
+        self.assertEqual((kwargs['method'], kwargs['url']),
+                         ('PUT', 'http://chago/edge/features/default/env/ling*orm/kwong%20pastry%2F1?shop=omu'))
         self.assertEqual(kwargs['headers']['Content-Type'], 'application/json')
         self.assertEqual(kwargs['headers']['X-Fwend'], 'abu')
         self.assertNotIn('x-featurehub', kwargs['headers'])
-        self.assertNotIn('sdk_version', args[1])
+        self.assertNotIn('sdk_version', kwargs['url'])
         self.assertEqual(body, {'value': 'mango'})
 
     def test_bodies(self):

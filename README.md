@@ -134,6 +134,16 @@ specifications. Most applications need no code changes, but go through these ste
 13. **Custom edge services.** `EdgeService.context_change()` now also takes the context's attributes
     (`context_change(header, attributes=None)`), and edge services have a `context_header` property, which every context
     of a config compares itself with. A subclass that overrides `context_change(self, header)` needs the new parameter.
+    One that is sent the context should also notify the repository through
+    `repository.receiver_for_context(header)`, taken in `context_change()` and kept by each request made for that context.
+    It has `notify()` and `mark_environment_stale()`, and ignores whatever arrives after the context has changed again.
+    Calling `repository.notify()` directly still works, but features that arrive late would be taken for the new
+    context's.
+
+14. **One user for each server evaluated key.** `build()` raises an `AnotherUserError` for a context with another
+    `user_key` than the first one built, signing in and signing out included. Create a new `FeatureHubConfig` for another
+    user, or use a Client Evaluated key (see
+    [Server Evaluated API Keys](#server-evaluated-api-keys-one-user-one-config-one-context)).
 
 New in 2.0 and optional to adopt: extra headers for every request to FeatureHub
 (`FeatureHubConfig(..., headers={...})`), readiness and failure listeners, waiting for features in `init()`
@@ -393,10 +403,11 @@ evaluated locally, so any number of threads and users can have their own context
 than one user.** A server handling many users needs a **Client Evaluated** key.
 
 FeatureHub evaluates the features for the context, and the SDK holds only that one set of features: every context
-created by `config.new_context()` shares it. If a second user's context is built, it replaces the first user's features,
-and either user can be given the other's values. Nothing raises an error, and `build()` waiting for the new features
-doesn't prevent it. This only happens if the rule above is broken. If a different user signs in, close the config and
-create a new one for them.
+created by `config.new_context()` shares it. The SDK enforces the rule: the first context you build says who the user is,
+and `build()` raises an `AnotherUserError` (a `ValueError`) for a context with any other `user_key`. No request is made,
+and the features stay as they were. A context with no `user_key`, or an empty one, is an anonymous user, so signing in and
+signing out are changes of user too: set the `user_key` before the first `build()`. When a different user signs in, close
+the config and create a new one for them. The same goes for a `features_url` with `send_context=True`.
 
 Create the context once, for your one user, and keep it. If that user's attributes change, change them on the same
 context and build it again:
@@ -512,6 +523,9 @@ features are written to Redis, not those of another store.
 
 The store has a thread of its own, which does not survive a fork: with a server that forks (Gunicorn or uWSGI with
 preloading), create the config and the store in each worker, after the fork.
+
+A store belongs to the one config that attached it. Given to a second config, it is refused: that is logged, the second
+config carries on without it, and closing that config leaves the store working for the first.
 
 #### Read-only: features from Redis alone
 

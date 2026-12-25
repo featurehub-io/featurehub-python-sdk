@@ -10,9 +10,9 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
 
-from featurehub_sdk.edge_service import _pool_manager, _request_headers, _request_within
+from featurehub_sdk.edge_service import _edge_url, _encode_component, _error_kind, _loggable_key, _pool_manager, \
+    _request_headers, _request_within
 
 log = logging.getLogger('featurehub_sdk')
 
@@ -83,12 +83,9 @@ class FeatureUpdater:
         self._http = _pool_manager()
 
     # <host>/features/<apiKey>/<featureKey>: the API key as it is (its / are path separators, as when streaming), the
-    # feature key encoded as a path segment, and a query string in the host kept after the path
+    # feature key encoded as a path segment, and a query string in the host kept after the path (see _edge_url)
     def url(self, feature_key: str) -> str:
-        parts = urlsplit(self._edge_url)
-        base = parts.path if parts.path.endswith('/') else parts.path + '/'
-        path = f"{base}features/{self._api_key}/{quote(feature_key, safe='')}"
-        return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ''))
+        return _edge_url(self._edge_url, f"/{self._api_key}/{_encode_component(feature_key)}", [])
 
     # the FeatureStateUpdate body. a JSON feature's value given as a dict or list is sent as its JSON text, as
     # FeatureHub reads the value as text
@@ -116,7 +113,7 @@ class FeatureUpdater:
             resp = _request_within(self._http, self._timeout, 'PUT', self.url(feature_key),
                                    body=json.dumps(body).encode('utf-8'), headers=headers, retries=False)
         except Exception as err:  # a network error or a timeout
-            log.warning("failed to update featurehub feature %s: %s", feature_key, err)
+            log.warning("failed to update featurehub feature %s: %s", _loggable_key(feature_key), _error_kind(err))
             return FeatureUpdateResult(FeatureUpdateOutcome.FAILED)
         outcome = _OUTCOMES.get(resp.status, FeatureUpdateOutcome.FAILED)
         retry_after = _retry_after(resp.headers.get('retry-after')) \

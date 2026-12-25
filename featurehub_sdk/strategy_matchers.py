@@ -145,7 +145,10 @@ _JS_NOT_SPACE = ('\\x00-\x08\x0e-\x1f!-\u009f\u00a1-\u167f\u1681-\u1fff\u200b-\u
                  '\u2060-\u2fff\u3001-\ufefe\uff00-\U0010ffff')
 
 # the letters that mean something after a backslash in JavaScript; any other is itself (Python has more: \A, \Z, \a)
-_JS_ESCAPES = 'dDwWsSbBfnrtvcxuk'
+_JS_ESCAPES = 'dDwWsSbBfnrtvcxu'
+# whether a pattern has a named group is found once its escapes and classes, which can look like one, are taken out
+_ESCAPE_OR_CLASS = re.compile(r'\\.|\[(?:\\.|[^\]\\])*\]', re.DOTALL)
+_NAMED_GROUP = re.compile(r'\(\?<[^=!]')
 _COUNTED = re.compile(r'(?<!\\)\{[0-9]+(,[0-9]*)?\}$')
 _HEX = re.compile(r'x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}')
 
@@ -204,9 +207,11 @@ def _js_class(pattern: str, i: int) -> Tuple[str, int]:
 
 
 # an ECMAScript pattern as a Python one (rollout-strategies.yaml js_conversions.regex, regex_vectors): \d, \w and \b are
-# ASCII, \s is JavaScript's whitespace, (?<name>...) and \k<name> are named groups, $ is the end of the string only
+# ASCII, \s is JavaScript's whitespace, (?<name>...) and \k<name> are named groups (\k is the letter k in a pattern
+# without any, and \p and \P always letters), $ is the end of the string only
 # (Python's also matches before a final newline), and classes and needless escapes are read as JavaScript does
 def _js_pattern(pattern: str) -> str:
+    named_groups = _NAMED_GROUP.search(_ESCAPE_OR_CLASS.sub('', pattern)) is not None
     out = []
     i = 0
     while i < len(pattern):
@@ -215,7 +220,9 @@ def _js_pattern(pattern: str) -> str:
             n = pattern[i + 1]
             if n in 'sS':
                 text, end = f"[{'^' if n == 'S' else ''}{_JS_SPACE}]", i + 2
-            elif n == 'k' and pattern.startswith('<', i + 2) and '>' in pattern[i + 3:]:
+            elif n == 'k' and named_groups:
+                if not pattern.startswith('<', i + 2) or '>' not in pattern[i + 3:]:
+                    raise _Invalid()
                 end = pattern.index('>', i + 3)
                 text, end = f'(?P={pattern[i + 3:end]})', end + 1
             else:

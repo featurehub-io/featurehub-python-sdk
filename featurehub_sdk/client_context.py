@@ -11,7 +11,7 @@ import urllib.parse
 import asyncio
 
 from featurehub_sdk.date_times import format_date_time
-from featurehub_sdk.edge_service import EdgeService
+from featurehub_sdk.edge_service import EdgeService, _error_trace, _loggable_key
 from featurehub_sdk.interceptors import InterceptorValue
 from featurehub_sdk.strategy_attribute_country_name import StrategyAttributeCountryName
 from featurehub_sdk.strategy_attribute_device_name import StrategyAttributeDeviceName
@@ -408,8 +408,8 @@ def _refresh_if_stale(edge: EdgeService, current_edge: Optional[CurrentEdge]):
             edge = current_edge()
         if edge is not None:  # it is None once the config is closed
             edge.refresh_if_stale()
-    except Exception:
-        log.warning("failed to refresh featurehub features, using the ones held", exc_info=True)
+    except Exception as err:
+        log.warning("failed to refresh featurehub features, using the ones held: %s", _error_trace(err))
 
 
 # closes an edge service whose config was closed while something was starting it, as that may have started it again
@@ -521,6 +521,11 @@ class InvalidContextError(ValueError):
     """an evaluation context with a value that is not a string, number, boolean or date-time (or a list of them)"""
 
 
+class AnotherUserError(InvalidContextError):
+    """a context for another user than the one whose features a config with a server evaluated key (or send_context)
+    has: it is for one user, ever. every other user needs a FeatureHubConfig of their own"""
+
+
 # the attribute names FeatureHub knows (the Edge API's StrategyAttributeWellKnownNames), recognised case-insensitively
 WELL_KNOWN_ATTRIBUTES = ('device', 'country', 'platform', 'userkey', 'session', 'version')
 
@@ -539,7 +544,8 @@ def map_evaluation_context(context: Optional[Dict[str, Any]]) -> Dict[str, List[
         values = list(value) if isinstance(value, (list, tuple)) else [value]
         for v in values:
             if v is not None and not isinstance(v, _CONTEXT_VALUE_TYPES):
-                raise InvalidContextError(f"context attribute {key!r} has a value that is not allowed: {v!r}")
+                raise InvalidContextError(f"context attribute {_loggable_key(key)} has a value that is not allowed: "
+                                          f"{type(v).__name__}")
         values = [v for v in values if v is not None]
         name = str(key)
         if name.lower() in ('targetingkey', ClientContext.USER_KEY):
@@ -555,8 +561,8 @@ class ServerEvalFeatureContext(ClientContext):
     # server eval feature context needs to evaluate the context on the server, so we need to wrap up the
     # context in a bunch of url encoded key value pairs and send it off to the edge service to be updated and
     # refreshed.
-    # a FeatureHubConfig has ONE context for all of these: they share the edge service and its repository, so building
-    # one with other attributes changes the features every other one reads. see the README
+    # a FeatureHubConfig has ONE user, and one context, for all of these: they share the edge service and its repository,
+    # so building one with other attributes changes the features every other one reads. see the README
     _current_edge: Optional[EdgeService]
 
     # current_edge is as ClientEvalFeatureContext's
@@ -565,7 +571,11 @@ class ServerEvalFeatureContext(ClientContext):
         super().__init__(repo)
         self._current_edge = edge
         self._get_edge = current_edge
+        # the attributes last built, which it goes back to if other ones are refused
+        self._built: Dict[str, List[Any]] = {}
 
+    # raises AnotherUserError if its user key isn't that of the config's one user (none, or an empty one, is an
+    # anonymous user). nothing is requested, and the features stay as they are
     async def build(self) -> ClientContext:
         new_header = x_featurehub_header(self._attributes)
         # compared with the context the edge service has, not one this object last sent: another context may have
@@ -573,6 +583,11 @@ class ServerEvalFeatureContext(ClientContext):
         edge = self._current_edge if self._get_edge is None else self._get_edge()
         if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
             return self
+        if not edge.is_the_user(','.join(wire_attributes(self._attributes).get(ClientContext.USER_KEY, []))):
+            self._attributes = dict(self._built)
+            raise AnotherUserError("a server evaluated key is for one user, and this config already has another one's "
+                                   "features. close it, and create a new FeatureHubConfig for this user")
+        self._built = {name: list(values) for name, values in self._attributes.items()}
         current = edge.context_header
 
         try:
@@ -580,7 +595,8 @@ class ServerEvalFeatureContext(ClientContext):
                 await edge.same_context()  # its features may still be on their way, or have failed to come
             else:
                 edge.context_header = new_header
-                self._repository.not_ready()
+                if edge._makes_repository_stale is not True:
+                    self._repository.not_ready()
                 await edge.context_change(new_header, wire_attributes(self._attributes))
         finally:
             _close_if_replaced(edge, self._get_edge)

@@ -27,7 +27,7 @@ try:
 except ImportError as e:  # pragma: no cover - only without the extra
     raise ImportError("featurehub_sdk.yaml_store needs PyYAML: install featurehub-sdk[yaml]") from e
 
-from featurehub_sdk.feature_store import FeatureStore, FeatureStoreTarget, SOURCE_LOCAL_YAML_STORE
+from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, SOURCE_LOCAL_YAML_STORE
 from featurehub_sdk.interceptors import InterceptorValue, ValueInterceptor
 
 log = logging.getLogger('featurehub_sdk')
@@ -153,6 +153,9 @@ class LocalYamlFeatureStore(FeatureStore):
         return self._filename
 
     async def attach(self, target: FeatureStoreTarget) -> None:
+        if self._target is not None and self._target.repository is not target.repository:
+            raise FeatureStoreRefusedError("the local yaml feature store is another config's: create one for each config. "
+                                           "not attached")
         self._target = target
         try:
             values = await _on_a_thread(lambda: read_flag_values(self._filename))

@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, List, Optional
 
+from featurehub_sdk.edge_service import _loggable_key
+
 FEATURE_TYPES = ('BOOLEAN', 'STRING', 'NUMBER', 'JSON')
 
 
@@ -83,15 +85,16 @@ def _decode_feature(feature: Any) -> dict:
         raise FeatureSnapshotFormatError(f"a feature must be an object, not {type(feature).__name__}")
     for name in ('id', 'key'):
         if not isinstance(feature.get(name), str) or not feature.get(name):
-            raise FeatureSnapshotFormatError(f"a feature needs a string {name}: {feature!r}")
+            raise FeatureSnapshotFormatError(f"a feature needs a string {name}")
     version = feature.get('version')
     # required in a snapshot, and never defaulted to 0: the SHA, the update rule and change events all depend on it
     if not is_version(version):
-        raise FeatureSnapshotFormatError(f"feature {feature['key']!r} needs a numeric version")
+        raise FeatureSnapshotFormatError(f"feature {_loggable_key(feature['key'])} needs a numeric version")
     if feature.get('type') not in FEATURE_TYPES:
-        raise FeatureSnapshotFormatError(f"feature {feature['key']!r} has an invalid type {feature.get('type')!r}")
+        raise FeatureSnapshotFormatError(f"feature {_loggable_key(feature['key'])} has an invalid type")
     if not are_strategies(feature.get('strategies')):
-        raise FeatureSnapshotFormatError(f"feature {feature['key']!r} has strategies that are not a list of strategies")
+        raise FeatureSnapshotFormatError(f"feature {_loggable_key(feature['key'])} has strategies that are not a "
+                                         "list of strategies")
     decoded = dict(feature)
     decoded['version'] = int(version)
     return decoded
@@ -126,8 +129,8 @@ class FeatureSnapshot:
         if isinstance(data, str):
             try:
                 data = json.loads(data)
-            except ValueError as e:
-                raise FeatureSnapshotFormatError(f"a snapshot must be JSON: {e}") from None
+            except ValueError:
+                raise FeatureSnapshotFormatError("a snapshot must be JSON") from None
         sha = None
         if isinstance(data, dict):
             if not isinstance(data.get('features'), list):

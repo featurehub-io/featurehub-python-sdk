@@ -65,24 +65,24 @@ class ServerEvaluatedContextTest(TestCase):
         repo = FeatureHubRepository()
 
         def respond(**kw):
-            user = kw['headers']['x-featurehub'].split('=')[1]
-            return _response(200, [{'id': 'e', 'features': _features(user)}])
+            plan = kw['headers']['x-featurehub'].split(',')[0].split('=')[1]
+            return _response(200, [{'id': 'e', 'features': _features(plan)}])
 
         poller = self._poller(repo, respond)
-        ling = ServerEvalFeatureContext(repo, poller).user_key('ling')
-        orm = ServerEvalFeatureContext(repo, poller).user_key('orm')
-        self.assertEqual(asyncio.run(ling.build()).get_string('kwong-pastry'), 'ling')
-        self.assertEqual(asyncio.run(orm.build()).get_string('kwong-pastry'), 'orm')
-        self.assertEqual(asyncio.run(ling.build()).get_string('kwong-pastry'), 'ling')
+        free = ServerEvalFeatureContext(repo, poller).user_key('orm').attribute_values('plan', 'free')
+        gold = ServerEvalFeatureContext(repo, poller).user_key('orm').attribute_values('plan', 'gold')
+        self.assertEqual(asyncio.run(free.build()).get_string('kwong-pastry'), 'free')
+        self.assertEqual(asyncio.run(gold.build()).get_string('kwong-pastry'), 'gold')
+        self.assertEqual(asyncio.run(free.build()).get_string('kwong-pastry'), 'free')
 
     # a poll in flight for the old context is not applied as the new context's features
     def test_a_response_for_the_previous_context_is_discarded(self):
         repo = FeatureHubRepository()
         request = PollingRequest('http://edge/', ['a/b'], repo)
-        request.change_context('userkey=ling')
+        request.change_context('plan=free,userkey=orm')
 
         def respond(**kw):
-            request.change_context('userkey=orm')  # the context changes while the request is in flight
+            request.change_context('plan=gold,userkey=orm')  # the context changes while the request is in flight
             return _response(200, [{'id': 'e', 'features': _features('ling')}])
 
         request._http = MagicMock()

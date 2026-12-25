@@ -8,13 +8,12 @@ import os
 import asyncio
 import logging.config
 import threading
-from contextlib import nullcontext
 from typing import List
 
 from flask import Flask, jsonify, abort, request, Response
 from flask_cors import CORS
 
-from featurehub_sdk.client_context import ClientContext, Readiness
+from featurehub_sdk.client_context import ClientContext
 from featurehub_sdk.version import sdk_version
 from featurehub_sdk.featurehub_config import FeatureHubConfig
 from featurehub_sdk.redis_store import RedisFeatureStore
@@ -47,7 +46,8 @@ class Todo:
 
 # this server's FeatureHub configuration, from the environment:
 # - FEATUREHUB_CLIENT_API_KEY, or else FEATUREHUB_SERVER_API_KEY, which has to poll (FEATUREHUB_CONNECT_INTERVAL). the
-#   server key is only for the e2e tests: it must only ever have one user, so a real server needs a client evaluated key
+#   server key is only for the e2e tests: its config must only ever have one user, so each user is given their own, and a
+#   real server needs a client evaluated key
 # - FEATUREHUB_REDIS_URL shares the features with other processes through Redis. with FEATUREHUB_READ_ONLY=true they come
 #   from Redis alone, and another process has to keep it up to date
 def featurehub_config() -> FeatureHubConfig:
@@ -94,34 +94,40 @@ def create_app(config=None):
     print("starting featurehub")
     asyncio.run(fh_config.init())
 
-    # don't copy this: a server evaluated key must only ever have one user, but the e2e tests run several through this
-    # server. the lock is held from building a context until its features have been read, so that another request can't
-    # replace them in between. a client evaluated key's contexts don't affect each other, so nothing has to wait
-    context_lock = nullcontext() if fh_config.client_evaluated() else threading.Lock()
+    # a server evaluated key's config is for one user, ever, so each user has a config of their own, with its own
+    # polling. it is only for the e2e tests: a server with many users needs a client evaluated key, whose one config is
+    # for all of them
+    user_configs = {}
+    user_configs_lock = threading.Lock()
 
-    # build() returns after 10 seconds, or if the request fails, with the previous context's features still held: with
-    # several users those would be someone else's, so the request fails instead
-    def check_current():
-        if not fh_config.client_evaluated() and fh_config.repository().readiness != Readiness.Ready:
+    async def context_for(user: str) -> ClientContext:
+        if fh_config.client_evaluated():
+            return await fh_config.new_context().user_key(user).build()
+
+        with user_configs_lock:
+            user_config = user_configs.get(user)
+            if user_config is None:
+                user_config = user_configs[user] = featurehub_config()
+        ctx = await user_config.new_context().user_key(user).build()
+        await user_config.init()  # after the context, so that the first request is for this user
+        # build() returns after 10 seconds, or if the request fails
+        if not user_config.repository().is_ready():
             abort(503)
+        return ctx
 
     # Definition of the routes. Put them into their own file. See also
     # Flask Blueprints: http://flask.pocoo.org/docs/latest/blueprints
 
     @app.route("/async-name/<name>")
     async def async_name_arg(name):
-        with context_lock:
-            ctx = await fh_config.new_context().user_key(name).build()
-            check_current()
-            uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+        ctx = await context_for(name)
+        uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
         return "HELLO WORLD" if uppercase else "hello world"
 
     @app.route("/name/<name>")
     def name_arg(name):
-        with context_lock:
-            ctx = fh_config.new_context().user_key(name).build_sync()
-            check_current()
-            uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+        ctx = asyncio.run(context_for(name))
+        uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
         return "HELLO WORLD" if uppercase else "hello world"
 
 
@@ -227,11 +233,9 @@ def create_app(config=None):
         todos = user_todos(user)
         new_todos = []
 
-        with context_lock:
-            ctx = fh_config.new_context().user_key(user).build_sync()
-            check_current()
-            for todo in todos:
-                new_todos.append(Todo(todo.todo_id, process_title(ctx, todo.title), todo.resolved).to_dict())
+        ctx = asyncio.run(context_for(user))
+        for todo in todos:
+            new_todos.append(Todo(todo.todo_id, process_title(ctx, todo.title), todo.resolved).to_dict())
 
         return jsonify(new_todos)
 

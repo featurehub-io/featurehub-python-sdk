@@ -163,7 +163,46 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.9.0, feature-store.yaml 1.5.1 and rollout-strategies.yaml 2.1.1:
+        - aligned with featurehub-protocol.yaml 1.22.0, feature-snapshot-protocol.yaml 2.5.0, feature-store.yaml 1.11.0
+          and rollout-strategies.yaml 2.1.4:
+            - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
+              an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
+              signing out included. Nothing is requested and the features stay as they were. Close the config and create
+              a new one for another user
+            - after a change of context the first full set of features replaces everything, whatever the versions, and
+              until it arrives single updates don't change what is held. A listener that changes the context is safe
+            - a store's copy of a feature that FeatureHub has since renamed, or given another type, no longer undoes that
+            - nothing logged, and no error, has a URL's query, user or password, an API key, a user's context or a
+              feature's value in it, what urllib3 logs about the SDK's requests included
+            - with a polling interval of 0, `init(wait_for_ready=...)` fails as soon as its only request does. With
+              passive polling it asks again once an interval while it waits
+            - polling works in a process forked from one that had started it (`build()` hung, and `init()` made no
+              request)
+            - the Redis store: a set with nothing valid in it is ignored rather than removing every feature, a refresh
+              keeps FeatureHub's renames, a full set removes features that could not be written earlier and keeps the
+              newer version of one it is out of date for, and the first read that succeeds after Redis was unreachable
+              writes what FeatureHub has sent
+            - a store that is already another config's is refused, with a `FeatureStoreRefusedError` that is logged, and
+              a config closes only the stores that attached to it
+            - a local YAML store is ignored, with a warning, once FeatureHub has sent its features
+            - an application's own If-None-Match header is never sent to a `features_url`
+        - aligned with featurehub-protocol.yaml 1.13.1, feature-snapshot-protocol.yaml 2.4.1, feature-store.yaml 1.5.3 and
+          rollout-strategies.yaml 2.1.2:
+            - a feature renamed in FeatureHub moves to its new key when it arrives on its own, as it does in a full set:
+              the old key kept its value too. Listeners for both keys are called
+            - a feature whose strategies alone differ, at the same version, replaces the one held, and a listener is told
+              when only the id of a feature with strategies changes, as its percentages then give other values
+            - a server evaluated context change: a rejection, a stale environment or features for the last context that
+              arrive just as it changes no longer count for the new one
+            - `repository.receiver_for_context(header)` is for a custom edge service that is sent the context: it ignores
+              what arrives for an earlier one
+            - in a REGEX pattern with no named groups `\k` is the letter k, as in JavaScript
+        - aligned with featurehub-protocol.yaml 1.12.0, feature-snapshot-protocol.yaml 2.4.0, feature-store.yaml 1.5.1 and
+          rollout-strategies.yaml 2.1.1:
+            - every request's URL is exactly the one the other SDKs send, so a CDN keeps one copy for all of them. Polling
+              sends the `/` in an API key as `%2F` (`apiKey=default%2F...`), a snapshot client sorts the context's
+              attributes, and the Edge URL's own query string is sent as given. The Edge URL may end with several `/`,
+              or with `/features`
             - with a server evaluated key, `build()` waits at most 10 seconds for the new context's features (any that
               arrive later are still used), and if the context changes again meanwhile it waits for the newest one's
             - `init(wait_for_ready=...)` no longer closes the config when the features don't arrive in time: it still

@@ -56,18 +56,18 @@ class ServerEvalFeatureContextTest(TestCase):
 
     def test_the_same_context_as_the_edge_service_has_changes_nothing(self):
         # another context of the same config already asked for these attributes
-        self.mock_edge.context_header = 'userkey=ling'
-        asyncio.run(self.client_context.user_key('ling').build())
+        self.mock_edge.context_header = 'plan=free,userkey=orm'
+        asyncio.run(self.client_context.user_key('orm').attribute_values('plan', 'free').build())
         self.mock_repo.not_ready.assert_not_called()
         self.mock_edge.context_change.assert_not_called()
 
     def test_a_context_changed_by_another_is_fetched_again(self):
-        asyncio.run(self.client_context.user_key('ling').build())
-        # another context of the same config changes it to orm
-        self.mock_edge.context_header = 'userkey=orm'
+        asyncio.run(self.client_context.user_key('orm').attribute_values('plan', 'free').build())
+        # another context of the same config changes the user's plan to gold
+        self.mock_edge.context_header = 'plan=gold,userkey=orm'
         asyncio.run(self.client_context.build())
         self.assertEqual(self.mock_edge.context_change.call_count, 2)
-        self.assertEqual(self.mock_edge.context_change.call_args.args[0], 'userkey=ling')
+        self.assertEqual(self.mock_edge.context_change.call_args.args[0], 'plan=free,userkey=orm')
 
     def test_requests_feature_do_not_use_with_context(self):
         self.client_context.feature('X')

@@ -5,7 +5,7 @@ import time
 from typing import Dict, List, Optional
 
 from featurehub_sdk import edge_service
-from featurehub_sdk.edge_service import EdgeService
+from featurehub_sdk.edge_service import EdgeService, _error_trace
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult, PollingRequest
 
@@ -54,6 +54,7 @@ class PollingEdgeService(EdgeService):
     _single_fetch: bool
     _passive: bool
     _last_fetch: Optional[float]
+    _makes_repository_stale = True
 
     # headers are extra headers sent with every request (e.g. for an API gateway); the SDK's own headers win over
     # any of the same name.
@@ -99,7 +100,7 @@ class PollingEdgeService(EdgeService):
         self._connected = False
         # closed, but fetching once for a context change: once that is done it is closed again
         self._single_fetch = False
-        log.debug("polling url %s", self._request.url())
+        log.debug("polling %s", self._request.loggable_url)
 
     # allow us to update the interval of the current polling edge service
     def update_interval(self, interval: int):
@@ -127,24 +128,30 @@ class PollingEdgeService(EdgeService):
     # fetches once and acts on the outcome. only the worker thread calls it
     def _get_updates(self) -> FetchResult:
         result = self._request.fetch(self._still_wanted)
-        if result.outcome in (FetchOutcome.FEATURES, FetchOutcome.STALE):  # only a 200 or 236 body changes it
-            self._apply_poll_interval(result.poll_interval)
-
-        if result.outcome == FetchOutcome.STALE:  # the environment will never change, so stop for good
-            with self._cond:
+        with self._cond:  # which context_change() holds too, so whether it is for the current context can't change
+            if result.context_number != self._request.context_number:
+                # nothing that a request for an earlier context brings is used, a rejection included: the new context's
+                # finds out for itself (featurehub-protocol.yaml providers.context_change.requests.superseded)
+                return FetchResult(FetchOutcome.DISCARDED, status=result.status, context_number=result.context_number)
+            if result.outcome in (FetchOutcome.FEATURES, FetchOutcome.STALE):  # only a 200 or 236 body changes it
+                self._apply_poll_interval(result.poll_interval)
+            if result.outcome == FetchOutcome.STALE:  # the environment will never change, so stop for good
                 self._stopped = True
+            elif result.outcome == FetchOutcome.REJECTED:  # the key or environment is rejected, so stop for good
+                self._invalid_key = True
+
+        if result.outcome == FetchOutcome.STALE:
             log.warning("environment is stale, stopped requesting updates")
             self._repository.mark_environment_stale()
-        elif result.outcome == FetchOutcome.REJECTED:  # the key or environment is rejected, so stop for good
+        elif result.outcome == FetchOutcome.REJECTED:
             try:
                 self._repository.notify("failed", None)
-            except Exception:  # a repository of your own: the key is rejected all the same
-                log.exception("failed to tell the repository that featurehub rejected the API key")
+            except Exception as err:  # a repository of your own: the key is rejected all the same
+                log.error("failed to tell the repository that featurehub rejected the API key: %s", _error_trace(err))
             with self._cond:
-                self._invalid_key = True
                 self._cancel = True
             log.error("featurehub rejected the API key with status %s, stopped polling %s", result.status,
-                      self._request.url())
+                      self._request.loggable_url)
         return result
 
     # closed while the request was in flight, so the response is no longer wanted
@@ -223,8 +230,18 @@ class PollingEdgeService(EdgeService):
                 self._wakeup.clear()
             self._wakeup.wait(min(remaining, threading.TIMEOUT_MAX))
 
+    # must be called holding self._cond. threads don't survive a fork, so in a forked process the worker is only the
+    # parent's: what it had been asked for will never be fetched, and polling needs a new one. returns whether it was so
+    def _forget_dead_worker(self) -> bool:
+        if self._worker is None or self._worker.is_alive():
+            return False
+        self._worker = None
+        self._completed = self._requested
+        return True
+
     # must be called holding self._cond. returns the request number to wait for, or None if polling has stopped
     def _request_fetch(self) -> Optional[int]:
+        self._forget_dead_worker()
         if self._cancel or self._stopped:
             return None
         self._requested += 1
@@ -242,7 +259,8 @@ class PollingEdgeService(EdgeService):
     # waits on another thread, so a running event loop isn't blocked. if the wait is cancelled (init() has run out of
     # time) the thread is let go, and the fetch carries on. deadline (time.monotonic()) is only for a context change
     async def _fetched(self, request: Optional[int], deadline: Optional[float] = None):
-        if request is None:
+        # a listener on the worker's own thread would wait for what only that thread can fetch
+        if request is None or threading.current_thread() is self._worker:
             return
         abandoned = threading.Event()
         try:
@@ -283,6 +301,7 @@ class PollingEdgeService(EdgeService):
         if not self._passive:
             return
         with self._cond:
+            self._forget_dead_worker()
             if self._started and self._needs_refresh():
                 self._request_fetch()
 
@@ -299,6 +318,7 @@ class PollingEdgeService(EdgeService):
     def _poll(self, starting: bool = False) -> Optional[int]:
         if self._invalid_key:  # don't try again with a key the server rejected (404)
             return None
+        self._forget_dead_worker()
         self._cancel = False
         self._single_fetch = False
         again = starting and self._interval <= 0 and self._requested <= self._completed
@@ -316,7 +336,9 @@ class PollingEdgeService(EdgeService):
         with self._cond:
             first, self._connected = not self._connected, True
             request = None
-            if self._started and not self._cancel and not self._single_fetch and self._requested > self._completed:
+            if self._forget_dead_worker():
+                request = self._poll(starting=True)
+            elif self._started and not self._cancel and not self._single_fetch and self._requested > self._completed:
                 request = self._requested
             elif not (self._started and not self._cancel and self._succeeded >= self._context_request and
                       (first or self._interval > 0)):
@@ -348,7 +370,7 @@ class PollingEdgeService(EdgeService):
                 request = None if invalid_key else self._context_request
                 invalid_key = False
             elif not invalid_key:
-                # the old context's features may have arrived since the caller did this
+                # after the request has the new context, so that nothing for the old one is taken for the new one's
                 self._repository.not_ready()
                 request = self._fetch_context()
                 self._context_request = request
@@ -375,6 +397,7 @@ class PollingEdgeService(EdgeService):
         with self._cond:
             if self._stopped or self._invalid_key or self._succeeded >= self._context_request:
                 return
+            self._forget_dead_worker()
             in_flight = self._requested > self._completed and self._worker is not None and not self._cancel
             request = self._requested if in_flight else self._fetch_context()
         await self._fetched(request, deadline)
@@ -386,6 +409,13 @@ class PollingEdgeService(EdgeService):
     @context_header.setter
     def context_header(self, header: Optional[str]):
         pass  # set by context_change(), on the request
+
+    # with an interval of 0, whether the last request has failed, as nothing asks again
+    @property
+    def only_request_failed(self) -> bool:
+        with self._cond:
+            return self._started and self._interval <= 0 and self._requested <= self._completed and \
+                self._context_request is not None and self._succeeded < self._context_request
 
     @property
     def cancelled(self):

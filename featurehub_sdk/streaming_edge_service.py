@@ -11,7 +11,7 @@ import time
 
 from featurehub_sdk.client_context import InternalFeatureRepository
 from featurehub_sdk.edge_service import EdgeService, PROTOCOL_SDK_VERSION, _edge_url, _env_number, _env_seconds, \
-    _no_retries, _request_headers
+    _error_kind, _error_trace, _loggable_url, _no_retries, _pool_manager, _request, _request_headers
 from featurehub_sdk.version import sdk_version
 
 log = logging.getLogger('featurehub_sdk')
@@ -28,6 +28,9 @@ _FEATURE_EVENTS = {'features': list, 'feature': dict, 'delete_feature': dict, 'd
 
 # Edge may hold a connection open, sending nothing, for up to this long before its bye
 _QUIET_CONNECTION = 5 * 60.0
+
+# sseclient logs the events it reads, with their data. this logs nothing
+_SILENT = logging.Logger('featurehub_sdk.sseclient', logging.CRITICAL + 1)
 
 # after this many short connections in a row, warn that something in front of Edge is ending its streams early
 _SHORT_CONNECTION_WARNING = 3
@@ -85,7 +88,7 @@ class _StreamingThread(threading.Thread):
                  headers: Optional[Dict[str, str]] = None):
         super().__init__(daemon=True, name="streaming-featurehub")
         # contextSha is always 0: only client evaluated keys stream, and they send no context
-        self._url = _edge_url(edge_url, f"features/{api_keys[0]}",
+        self._url = _edge_url(edge_url, f"/{api_keys[0]}",
                               [('contextSha', '0'), ('sdk_version', PROTOCOL_SDK_VERSION)])
         self._repository = repository
         self._headers = dict(headers) if headers else {}
@@ -111,7 +114,7 @@ class _StreamingThread(threading.Thread):
                                         read=read_timeout)
         self._clock = time.monotonic
         self._short_connections = 0
-        self._http = urllib3.PoolManager(retries=_no_retries())
+        self._http = _pool_manager(retries=_no_retries())
 
     # the wait before the next attempt, after `failures` consecutive failed ones (1 after a connection that worked):
     # the base delay grown by the multiplier for each failure after the first, up to the maximum
@@ -137,13 +140,12 @@ class _StreamingThread(threading.Thread):
             # server or proxy doesn't make a long connection look short
             requested = self._clock()
             try:
-                log.debug("featurehub starting request: %s", self._url)
+                log.debug("featurehub starting a stream from %s", _loggable_url(self._url))
                 sdk_headers = {'Accept': 'text/event-stream', 'X-SDK': 'Python', 'X-SDK-Version': sdk_version}
                 if last_event_id:
                     sdk_headers['Last-Event-ID'] = last_event_id
                 headers = _request_headers(self._headers, sdk_headers)
-                resp = self._http.request('GET', self._url, preload_content=False, headers=headers,
-                                          timeout=self._timeout)
+                resp = _request(self._http, 'GET', self._url, headers=headers, timeout=self._timeout)
                 if self._cancel:  # closed while connecting, before there was a client for close() to close
                     break
                 if 400 <= resp.status < 500:
@@ -156,12 +158,12 @@ class _StreamingThread(threading.Thread):
                     retried_status = True
                 elif not self._is_event_stream(resp):
                     # e.g. an HTML page from a gateway, proxy or captive portal: a failed connection, not a stream
-                    log.error("featurehub returned %s rather than an event stream",
-                              resp.headers.get('content-type') or 'no content type')
+                    log.error("featurehub returned something other than an event stream")
                 else:
                     opened = True
                     self._response = resp
                     self._client = sseclient.SSEClient(resp if resp.chunked else _Unchunked(resp))
+                    self._client._logger = _SILENT
                     if self._cancel:  # closed before there was a client for close() to close
                         break
                     for event in self._client.events():
@@ -177,7 +179,7 @@ class _StreamingThread(threading.Thread):
                         # the server sends a new one (an empty id resets it)
                         if event.id is not None and not lost_change:
                             last_event_id = event.id
-                        log.debug("received data %s: %s", event.event, event.data)
+                        log.debug("received a featurehub event, %s bytes", len(event.data or ''))
 
                         try:
                             if event.event == 'config':
@@ -190,12 +192,12 @@ class _StreamingThread(threading.Thread):
                                 if event.event == 'features' and lost_change:
                                     lost_change = False
                                     last_event_id = event.id
-                        except Exception:
+                        except Exception as err:
                             # a bad event or a failing repository listener shouldn't drop the stream
                             if event.event in _FEATURE_EVENTS:
                                 lost_change = True
                                 last_event_id = None
-                            log.exception("failed to process featurehub %s event", event.event)
+                            log.error("failed to process a featurehub event: %s", _error_trace(err))
 
                         if self._cancel or self._stopped or self._failed:
                             break
@@ -203,11 +205,11 @@ class _StreamingThread(threading.Thread):
             except (ValueError, urllib3.exceptions.HTTPError) as err:
                 # HTTPError is the base of all urllib3 errors, including failing to connect at all
                 if not self._cancel:  # close() interrupting the stream is expected
-                    log.error("failed to communicate with featurehub: %s", err)
-            except Exception:
+                    log.error("failed to communicate with featurehub: %s", _error_kind(err))
+            except Exception as err:
                 # anything else must not kill the thread, or updates would stop for good
                 if not self._cancel:
-                    log.exception("unexpected failure streaming from featurehub")
+                    log.error("unexpected failure streaming from featurehub: %s", _error_trace(err))
             finally:
                 self._client = self._response = None  # so close() can't close a stream from an earlier connection
                 # with preload_content=False the connection only goes back to the pool once released. it is closed
@@ -233,8 +235,8 @@ class _StreamingThread(threading.Thread):
             # the connection was lost and is being re-established: the features held are still the latest known
             try:
                 self._repository.notify("bye", None)
-            except Exception:
-                log.exception("failed to notify featurehub repository of the lost connection")
+            except Exception as err:
+                log.error("failed to notify featurehub repository of the lost connection: %s", _error_trace(err))
 
             # always wait before reconnecting so an unreachable server isn't hammered, waking early if cancelled
             retry_delay = self._retry_delay(failures,
@@ -284,7 +286,7 @@ class _StreamingThread(threading.Thread):
         if expected is not None:
             features = json.loads(data)
             if not isinstance(features, expected):
-                raise ValueError(f"not a JSON {'array' if expected is list else 'object'}: {data!r}")
+                raise ValueError(f"not a JSON {'array' if expected is list else 'object'}")
             return features
         if data and (data.startswith('{') or data.startswith('[')):
             return json.loads(data)
@@ -324,7 +326,7 @@ class _StreamingThread(threading.Thread):
                 response.shutdown()
                 return
             except Exception:  # it has just ended
-                log.debug("could not interrupt the featurehub stream", exc_info=True)
+                log.debug("could not interrupt the featurehub stream")
         if client:
             client.close()
 

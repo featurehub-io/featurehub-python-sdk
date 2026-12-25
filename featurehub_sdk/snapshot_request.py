@@ -1,30 +1,31 @@
 import logging
 import threading
 from typing import Callable, Dict, List, Optional
-from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 import urllib3
 
-from featurehub_sdk.edge_service import _env_seconds, _no_retries, _pool_manager, _request_headers, _request_within
+from featurehub_sdk.edge_service import _encode_query, _env_seconds, _error_kind, _error_trace, _loggable_url, \
+    _no_retries, _parameters_without, _pool_manager, _request_headers, _request_within, _split_url
 from featurehub_sdk.feature_snapshot import FeatureSnapshot, FeatureSnapshotFormatError, etag_for
+from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_features
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult
 
 log = logging.getLogger('featurehub_sdk')
 
 
-def _encode(value: str) -> str:
-    return quote(value, safe="-_.!~*'()")
-
-
-# the URL of a request for a context: the url's own query parameters (less any that a context attribute replaces), then
-# each attribute's values as repeated parameters. with no attributes, the url unchanged
+# the URL of a request for a context (feature-snapshot-protocol.yaml client.request.url_construction): the url's own
+# query parameters, less any that a context attribute replaces, then each attribute's values as repeated parameters,
+# sorted by the encoded name. with no attributes it is the url as it is, less its fragment, and with
+# what a query can't have encoded
 def snapshot_url(url: str, attributes: Optional[Dict[str, List[str]]]) -> str:
-    if not attributes:
-        return url
-    parts = urlsplit(url)
-    kept = [p for p in parts.query.split('&') if p and unquote_plus(p.split('=', 1)[0]) not in attributes]
-    added = [f"{_encode(name)}={_encode(value)}" for name, values in attributes.items() for value in values]
-    return urlunsplit(parts._replace(query='&'.join(kept + added)))
+    context = {name: values for name, values in (attributes or {}).items() if values}
+    base, query = _split_url(url)
+    if not context:
+        return f"{base}?{query}" if '?' in url.split('#', 1)[0] else base
+    encoded = sorted((_encode_query(name), values) for name, values in context.items())
+    parameters = _parameters_without(query, context) + \
+        [f"{name}={_encode_query(value)}" for name, values in encoded for value in values]
+    return base + '?' + '&'.join(parameters)
 
 
 # one GET of a feature snapshot from your own server (feature-snapshot-protocol.yaml client): the snapshot client's
@@ -46,7 +47,7 @@ class SnapshotRequest:
         self._attributes: Optional[Dict[str, List[str]]] = None
         # how many times the context has changed
         self._context_number = 0
-        self._url = features_url
+        self._url = snapshot_url(features_url, None)
         # the ETag held, and the URL it was fetched for: it is only sent with exactly that URL
         self._etag: Optional[str] = None
         self._etag_url: Optional[str] = None
@@ -56,6 +57,10 @@ class SnapshotRequest:
     def url(self, sha_context: str = "0") -> str:
         with self._lock:
             return self._url
+
+    @property
+    def loggable_url(self) -> str:
+        return _loggable_url(self._features_url)
 
     @property
     def context(self) -> Optional[str]:
@@ -102,9 +107,10 @@ class SnapshotRequest:
         sdk_headers = {'Accept': 'application/json'}
         if etag:
             sdk_headers['If-None-Match'] = etag
-        # your own server: the application's If-None-Match is only replaced when the client sends its own
-        headers = _request_headers(self._headers, sdk_headers, protected=())
-        log.debug("fetching features from %s", url)
+        # an application's own If-None-Match is never sent: a 304 to the first request would leave no features
+        headers = _request_headers(self._headers, sdk_headers, protected=('if-none-match',))
+        where = self.loggable_url
+        log.debug("fetching features from %s", where)
 
         try:
             resp = _request_within(self._http, self._timeout, method='GET', url=url, headers=headers)
@@ -113,33 +119,37 @@ class SnapshotRequest:
             if resp.status == 200:
                 snapshot = FeatureSnapshot.decode(resp.data)
                 load = getattr(self._repository, 'load_feature_snapshot', None)
-                if load is not None:
+                if load is not None and \
+                        getattr(load, '__func__', None) is not FeatureHubRepository.load_feature_snapshot:
+                    # a repository of your own
                     load(snapshot)
-                else:  # a repository of your own
-                    self._repository.notify('features', snapshot.features)
+                    current = self.context_number == number
+                else:
+                    current = _notify_features(self._repository, snapshot.features,
+                                               lambda: self.context_number != number)
+                if not current:  # they are not the features of the context wanted now
+                    self._repository.not_ready()
+                    return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
                 # only kept once they are loaded, or a 304 would follow a failure and they would never be
                 with self._lock:
-                    superseded = self._context_number != number
-                    if not superseded:
+                    if self._context_number == number:
                         # the server's ETag, else its sha; with neither, no ETag (a client computes no SHA)
                         self._etag = resp.headers.get('etag') or (etag_for(snapshot.sha) if snapshot.sha else None)
                         self._etag_url = url
-                if superseded:  # while they were being applied, so they are not the features of the context wanted now
-                    self._repository.not_ready()
                 return FetchResult(FetchOutcome.FEATURES, status=resp.status)
         except FeatureSnapshotFormatError as err:
-            log.error("the features from %s are not a feature snapshot: %s", url, err)
+            log.error("the features from %s are not a feature snapshot: %s", where, err)
             return FetchResult(FetchOutcome.FAILED)
         except (ValueError, urllib3.exceptions.HTTPError) as err:
-            log.error("failed to fetch features from %s: %s", url, err)
+            log.error("failed to fetch features from %s: %s", where, _error_kind(err))
             return FetchResult(FetchOutcome.FAILED)
-        except Exception:
-            log.exception("failed to process the features from %s", url)
+        except Exception as err:
+            log.error("failed to process the features from %s: %s", where, _error_trace(err))
             return FetchResult(FetchOutcome.FAILED)
 
         if resp.status == 304:
             return FetchResult(FetchOutcome.UNCHANGED, status=resp.status)
         if 400 <= resp.status < 500 and resp.status != 429:  # rejected for good (a 429 is only rate limiting)
             return FetchResult(FetchOutcome.REJECTED, status=resp.status)
-        log.error("fetching features from %s returned status %s", url, resp.status)
+        log.error("fetching features from %s returned status %s", where, resp.status)
         return FetchResult(FetchOutcome.FAILED, status=resp.status)

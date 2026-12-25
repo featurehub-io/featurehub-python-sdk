@@ -604,18 +604,18 @@ class PollingProtocolTest(TestCase):
     def test_context_change_clears_the_etag(self):
         with patch("urllib3.PoolManager") as http_class_mock:
             poller, repo = self._poller(http_class_mock, headers={'etag': '"always-wonder"'}, interval=0)
-            asyncio.run(poller.context_change('userkey=ling'))
+            asyncio.run(poller.context_change('plan=free,userkey=orm'))
             self.assertEqual(poller._request._etag, '"always-wonder"')
             http_class_mock.return_value.request.return_value.headers = {}
-            asyncio.run(poller.context_change('userkey=orm'))
+            asyncio.run(poller.context_change('plan=gold,userkey=orm'))
             headers = http_class_mock.return_value.request.call_args.kwargs['headers']
             self.assertNotIn('if-none-match', headers)
-            self.assertEqual(headers['x-featurehub'], 'userkey=orm')
+            self.assertEqual(headers['x-featurehub'], 'plan=gold,userkey=orm')
 
     def test_etag_from_a_previous_context_is_not_kept(self):
         with patch("urllib3.PoolManager") as http_class_mock:
             def respond(**kwargs):
-                poller._request.change_context('userkey=orm')  # the context changed while the request was in flight
+                poller._request.change_context('plan=gold,userkey=orm')  # the context changed while the request was in flight
                 resp = MagicMock(name="http-response")
                 resp.status = 200
                 resp.headers = {'etag': '"keep-silent"'}

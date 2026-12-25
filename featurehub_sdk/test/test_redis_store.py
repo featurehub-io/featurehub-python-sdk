@@ -10,7 +10,7 @@ import fakeredis
 import redis
 
 from featurehub_sdk.feature_snapshot import features_sha
-from featurehub_sdk.feature_store import FeatureStoreTarget, SOURCE_LOCAL_YAML_STORE, SOURCE_REDIS_STORE, \
+from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStoreTarget, SOURCE_LOCAL_YAML_STORE, SOURCE_REDIS_STORE, \
     FeaturesReceived
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.redis_store import RedisFeatureStore
@@ -163,9 +163,9 @@ class RedisStoreConformanceTest(TestCase):
             store.flush()
         self.assertEqual(self._held(), ['ling:1'])
         self.redis.down = False
-        store.refresh()  # reconnected, but only FeatureHub's next update writes
+        store.refresh()  # the first read that succeeds does what attaching would have (store-late-first-read)
         self.assertTrue(store.connected)
-        self.assertEqual(self.other.keys(), [])
+        self.assertEqual(self._stored(), ['ling:1'])
         self.repo.notify('feature', _f('ling', 2))
         store.flush()
         self.assertEqual(self._stored(), ['ling:2'])
@@ -427,7 +427,7 @@ class RedisStoreConformanceTest(TestCase):
         self.repo.notify('features', [_f('ling')])
         self.assertEqual(self.other.keys(), [])
         self.assertTrue(self.redis.ping())  # a client given to it stays usable
-        with self.assertLogs('featurehub_sdk', level='ERROR'):
+        with self.assertRaises(FeatureStoreRefusedError):
             asyncio.run(store.attach(FeatureStoreTarget(self.repo, 'http://edge/', KEY)))
 
     def test_a_listener_told_of_a_refresh_can_close_the_store(self):

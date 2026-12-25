@@ -30,7 +30,7 @@ class SnapshotUrlTest(TestCase):
     def test_example(self):
         self.assertEqual(snapshot_url('https://my.app/api/features?app=web',
                                       {'userkey': ['fred'], 'country': ['nz'], 'tags': ['a', 'b']}),
-                         'https://my.app/api/features?app=web&userkey=fred&country=nz&tags=a&tags=b')
+                         'https://my.app/api/features?app=web&country=nz&tags=a&tags=b&userkey=fred')
 
     def test_no_context_is_the_url_unchanged(self):
         self.assertEqual(snapshot_url('https://my.app/features', {}), 'https://my.app/features')
@@ -74,15 +74,15 @@ class SnapshotRequestTest(TestCase):
     def test_after_a_context_change_no_if_none_match_is_sent(self):
         self.request._http.request.return_value = _response(200, FEATURES, etag='"juad"')
         self.request.fetch(lambda: True)
-        self.assertTrue(self.request.change_context('userkey=ling', {'userkey': ['ling']}))
+        self.assertTrue(self.request.change_context('plan=free,userkey=orm', {'userkey': ['orm'], 'plan': ['free']}))
         self.request.fetch(lambda: True)
         self.assertNotIn('If-None-Match', self._sent_headers())
-        self.assertEqual(self.request._http.request.call_args.kwargs['url'], 'https://my.app/features?userkey=ling')
+        self.assertEqual(self.request._http.request.call_args.kwargs['url'], 'https://my.app/features?plan=free&userkey=orm')
 
     # feature-snapshot-protocol.yaml client-discards-stale-context
     def test_a_response_after_the_context_changed_is_not_loaded(self):
         def respond(**kwargs):
-            self.request.change_context('userkey=orm', {'userkey': ['orm']})
+            self.request.change_context('plan=gold,userkey=orm', {'userkey': ['orm'], 'plan': ['gold']})
             return _response(200, FEATURES)
 
         self.request._http.request.side_effect = respond
@@ -105,7 +105,7 @@ class SnapshotRequestTest(TestCase):
 
     def test_without_send_context_the_url_never_changes(self):
         request = SnapshotRequest('https://my.app/features', self.repo)
-        request.change_context('userkey=ling', {'userkey': ['ling']})
+        request.change_context('plan=free,userkey=orm', {'userkey': ['orm'], 'plan': ['free']})
         self.assertEqual(request.url(), 'https://my.app/features')
 
     def test_a_rejection_stops_polling_and_notifies_failure(self):
@@ -174,7 +174,7 @@ class FeaturesUrlConfigTest(TestCase):
         edge._request._http.request.return_value = _response(200, FEATURES)
         ctx = asyncio.run(config.new_context().user_key('ling').attribute_values('shop', ['omu&co', 'uni']).build())
         self.assertEqual(edge._request._http.request.call_args.kwargs['url'],
-                         'https://my.app/features?userkey=ling&shop=omu%26co&shop=uni')
+                         'https://my.app/features?shop=omu%26co&shop=uni&userkey=ling')
         self.assertEqual(ctx.get_string('kwong-pastry'), 'mango')
 
 

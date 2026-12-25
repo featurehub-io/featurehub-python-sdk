@@ -4,13 +4,13 @@ import threading
 from dataclasses import dataclass
 from enum import Enum
 from hashlib import sha256
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import urllib3
 
-from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _no_retries, _pool_manager, \
-    _request_headers, _request_within, minimum_server_poll_interval
-from featurehub_sdk.featurehub_repository import FeatureHubRepository
+from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _error_kind, _error_trace, \
+    _loggable_url, _no_retries, _pool_manager, _request_headers, _request_within, minimum_server_poll_interval
+from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_features
 from featurehub_sdk.version import sdk_version
 
 log = logging.getLogger('featurehub_sdk')
@@ -63,9 +63,13 @@ class PollingRequest:
 
     # apiKey (each, in order), contextSha, sdk_version: featurehub-protocol.yaml featurehub_edge.query_parameters
     def url(self, sha_context: str = "0") -> str:
-        return _edge_url(self._edge_url, 'features',
+        return _edge_url(self._edge_url, '',
                          [('apiKey', key) for key in self._api_keys] +
                          [('contextSha', sha_context), ('sdk_version', PROTOCOL_SDK_VERSION)])
+
+    @property
+    def loggable_url(self) -> str:
+        return _loggable_url(self._edge_url)
 
     # sets the x-featurehub header sent from now on, returning whether it changed. the ETag belongs to the old context
     # (a 304 for it would leave the old context's features), so a change clears it
@@ -106,7 +110,7 @@ class PollingRequest:
                etag: Optional[str]) -> FetchResult:
         url = self.url(sha_context)
 
-        log.debug("polling %s", url)
+        log.debug("polling %s", self.loggable_url)
         sdk_headers = {
             'X-SDK': 'Python',
             'X-SDK-Version': sdk_version
@@ -127,17 +131,17 @@ class PollingRequest:
                 return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
 
             if resp.status == 200 or resp.status == 236:
-                poll_interval = self._apply_features(json.loads(resp.data.decode('utf-8')))
+                features, poll_interval = self._read_features(json.loads(resp.data.decode('utf-8')))
+                if not _notify_features(self._repository, features, lambda: self.context_number != number):
+                    self._repository.not_ready()  # they are not the features of the context wanted now
+                    return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
 
                 # only keep the etag once the body has been processed, otherwise a bad body would be followed by
                 # 304s for that etag and the features would never be fetched again. it belongs to the context it was
                 # fetched for, so it isn't kept if the context changed while the request was in flight
                 with self._lock:
-                    superseded = self._context_number != number
-                    if 'etag' in resp.headers and not superseded:
+                    if 'etag' in resp.headers and self._context_number == number:
                         self._etag = resp.headers['etag']
-                if superseded:  # while they were being applied, so they are not the features of the context wanted now
-                    self._repository.not_ready()
 
                 # Cache-Control is for HTTP caches in front of Edge, never a polling interval: it is not read
                 return FetchResult(FetchOutcome.STALE if resp.status == 236 else FetchOutcome.FEATURES,
@@ -145,11 +149,11 @@ class PollingRequest:
         except (ValueError, urllib3.exceptions.HTTPError) as err:
             # HTTPError is the base of all urllib3 errors, including failing to connect at all. ValueError covers
             # a body that isn't valid JSON/UTF-8. Either way it is transient, so the next poll tries again
-            log.error("failed to poll featurehub: %s", err)
+            log.error("failed to poll featurehub: %s", _error_kind(err))
             return FetchResult(FetchOutcome.FAILED)
-        except Exception:
+        except Exception as err:
             # anything else (unexpected response shape, a failing repository listener) must not stop polling either
-            log.exception("failed to process featurehub poll")
+            log.error("failed to process featurehub poll: %s", _error_trace(err))
             return FetchResult(FetchOutcome.FAILED)
 
         if 400 <= resp.status < 500:  # the key or environment is rejected (any 4xx, 429 included)
@@ -162,10 +166,10 @@ class PollingRequest:
         return FetchResult(FetchOutcome.FAILED, status=resp.status)
 
     # we get returned an environment for each API key. together their features are one full set, so they are given to
-    # the repository at once - one environment at a time would remove the features of the others. returns the smallest
-    # pollInterval the environments ask for (whole seconds, at least the minimum), or None
-    def _apply_features(self, data) -> Optional[int]:
-        log.debug("featurehub polling data was %s", data)
+    # the repository at once - one environment at a time would remove the features of the others. returns them, and the
+    # smallest pollInterval the environments ask for (whole seconds, at least the minimum), or None
+    @staticmethod
+    def _read_features(data) -> Tuple[list, Optional[int]]:
         if not isinstance(data, list):
             raise ValueError(f"expected a list of environments, got {type(data).__name__}")
         features = []
@@ -183,5 +187,5 @@ class PollingRequest:
                 continue
             if interval >= minimum_server_poll_interval():  # Edge never sends less, but something else might
                 intervals.append(int(interval))
-        self._repository.notify("features", features)
-        return min(intervals) if intervals else None
+        log.debug("featurehub polling returned %s features", len(features))
+        return features, min(intervals) if intervals else None

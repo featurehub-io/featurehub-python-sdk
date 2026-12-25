@@ -211,14 +211,14 @@ class ContextChangeTest(TestCase):
         def notify(status, data, *args, **kwargs):
             if status == 'features' and not changed:
                 changed.append(threading.Thread(
-                    target=lambda: config.new_context().user_key('orm').build_sync(), daemon=True))
+                    target=lambda: config.new_context().user_key('orm').attribute_values('plan', 'gold').build_sync(), daemon=True))
                 changed[0].start()
                 until = time.monotonic() + 5
-                while request.context != 'userkey=orm' and time.monotonic() < until:
+                while request.context != 'plan=gold,userkey=orm' and time.monotonic() < until:
                     time.sleep(0.005)
             return real(status, data, *args, **kwargs)
         repo.notify = notify
-        config.new_context().user_key('ling').build_sync()
+        config.new_context().user_key('orm').attribute_values('plan', 'free').build_sync()
         changed[0].join(5)
         self.assertEqual(repo.readiness, Readiness.Stale)
 
@@ -662,23 +662,23 @@ class OneRequestTest(TestCase):
         self.requests.side_effect = answer
         edge, threads = config.get_or_create_edge_service(), []
         # each changes once the one before has, and all of them while the first one's request is being answered
-        for name in ('ling', 'orm', 'fiona', 'chago'):
-            threads.append(self._building(config.new_context().user_key(name)))
+        for plan in ('free', 'gold', 'silver', 'platinum'):
+            threads.append(self._building(config.new_context().user_key('orm').attribute_values('plan', plan)))
             until = time.monotonic() + 5
-            while (edge.context_header != f'userkey={name}' or not self.requests.call_count) and \
+            while (edge.context_header != f'plan={plan},userkey=orm' or not self.requests.call_count) and \
                     time.monotonic() < until:
                 time.sleep(0.005)
         go.set()
         for thread in threads:
             thread.join(5)
             self.assertFalse(thread.is_alive())
-        self.assertEqual(self._contexts(), ['userkey=ling', 'userkey=chago'])
+        self.assertEqual(self._contexts(), ['plan=free,userkey=orm', 'plan=platinum,userkey=orm'])
 
     def test_another_contexts_features_are_never_called_current(self):
         config = self._config(_reply(data=_body(_f())), _reply(503), delay=0.2, interval=0)
-        config.new_context().user_key('ling').build_sync()
+        config.new_context().user_key('orm').attribute_values('plan', 'free').build_sync()
         self.assertEqual(config.repository().readiness, Readiness.Ready)
-        context = config.new_context().user_key('orm')
+        context = config.new_context().user_key('orm').attribute_values('plan', 'gold')
         thread = threading.Thread(target=context.build_sync)
         thread.start()
         time.sleep(0.1)
@@ -785,30 +785,31 @@ class OneRequestTest(TestCase):
 
     # conformance direct-context-change-overtaken
     def test_an_overtaken_build_waits_for_the_newest_contexts_features(self):
-        for ling_reply in (_reply(data=_body(_f('uni'))), _reply(503)):
+        for free_reply in (_reply(data=_body(_f('uni'))), _reply(503)):
             for interval in (0, 30):
-                with self.subTest(status=ling_reply.status, interval=interval):
+                with self.subTest(status=free_reply.status, interval=interval):
                     config = self._config(interval=interval)
-                    ling_go, orm_go, orm_sent = threading.Event(), threading.Event(), threading.Event()
+                    free_go, gold_go, gold_sent = threading.Event(), threading.Event(), threading.Event()
 
                     def answer(**kw):
-                        if kw['headers']['x-featurehub'] == 'userkey=ling':
-                            ling_go.wait(5)
-                            return ling_reply
-                        orm_sent.set()
-                        orm_go.wait(5)
+                        if kw['headers']['x-featurehub'] == 'plan=free,userkey=orm':
+                            free_go.wait(5)
+                            return free_reply
+                        gold_sent.set()
+                        gold_go.wait(5)
                         return _reply(data=_body(_f('omu&co')))
                     self.requests.side_effect = answer
-                    contexts = [config.new_context().user_key(name) for name in ('ling', 'orm')]
+                    contexts = [config.new_context().user_key('orm').attribute_values('plan', plan)
+                                for plan in ('free', 'gold')]
                     threads = []
                     for context in contexts:
                         threads.append(self._building(context))
                         time.sleep(0.1)
-                    ling_go.set()
-                    self.assertTrue(orm_sent.wait(3))
+                    free_go.set()
+                    self.assertTrue(gold_sent.wait(3))
                     time.sleep(0.2)
                     self.assertEqual([t.is_alive() for t in threads], [True, True])
-                    orm_go.set()
+                    gold_go.set()
                     for thread, context in zip(threads, contexts):
                         thread.join(3)
                         self.assertFalse(thread.is_alive())
@@ -818,9 +819,9 @@ class OneRequestTest(TestCase):
         config = self._config(delay=1.0)
         with patch.object(PollingEdgeService, 'CONTEXT_CHANGE_LIMIT', 0.6, create=True):
             started = time.monotonic()
-            first = self._building(config.new_context().user_key('ling'))
+            first = self._building(config.new_context().user_key('orm').attribute_values('plan', 'free'))
             time.sleep(0.4)
-            second = self._building(config.new_context().user_key('orm'))
+            second = self._building(config.new_context().user_key('orm').attribute_values('plan', 'gold'))
             first.join(3)
             self.assertLess(time.monotonic() - started, 0.9)
             self.assertTrue(second.is_alive())
@@ -830,10 +831,10 @@ class OneRequestTest(TestCase):
     def test_a_context_asked_for_just_after_another_thread_asked_waits_for_it(self):
         config = self._config(delay=0.3)
         edge = config.get_or_create_edge_service()
-        thread = threading.Thread(target=lambda: asyncio.run(edge.context_change('userkey=orm')))
+        thread = threading.Thread(target=lambda: asyncio.run(edge.context_change('plan=gold,userkey=orm')))
         thread.start()
         time.sleep(0.1)
-        asyncio.run(edge.context_change('userkey=orm'))  # it had seen the context before that
+        asyncio.run(edge.context_change('plan=gold,userkey=orm'))  # it had seen the context before that
         self.assertTrue(config.repository().is_ready())
         thread.join(5)
         self.assertEqual(self.requests.call_count, 1)

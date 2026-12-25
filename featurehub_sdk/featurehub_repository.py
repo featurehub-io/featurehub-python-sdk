@@ -1,15 +1,15 @@
 import copy
 import logging
 import threading
-from typing import Any, Callable, Optional, List, Dict, Tuple
+from typing import Any, Callable, Optional, List, Dict, Set, Tuple
 
 from featurehub_sdk.client_context import InternalFeatureRepository, ClientContext, Applied, RolloutStrategy, \
     Readiness, map_evaluation_context
 from featurehub_sdk.feature_snapshot import FeatureSnapshot, are_strategies, features_sha, is_version, \
     snapshot_sha, etag_for
 from featurehub_sdk.client_context import x_featurehub_header
-from featurehub_sdk.feature_store import SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, STORE_SOURCES, FeaturesReceived, FeatureReceived, FeatureDeleted, \
-    RawFeatureUpdate
+from featurehub_sdk.feature_store import SOURCE_FEATUREHUB, SOURCE_LOCAL_YAML_STORE, SOURCE_REDIS_STORE, \
+    STORE_SOURCES, FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
 from featurehub_sdk.fh_state_base_holder import FeatureStateHolder
 from featurehub_sdk.interceptors import ValueInterceptor, InterceptorValue
 from featurehub_sdk.strategy_matchers import ApplyFeature
@@ -34,6 +34,71 @@ def _always(held: dict, incoming: dict) -> bool:
 def _another_feature(held: dict, incoming: dict) -> bool:
     ids = held.get('id'), incoming.get('id')
     return None not in ids and ids[0] != ids[1]
+
+
+# whether a feature is no change to the one held with its key and version: a server evaluated one changes its value
+# without a new version when the context changes, and a store's can differ in anything. absent, null and no strategies
+# are the same, as are absent, null and false for l
+def _is_same(held: dict, incoming: dict) -> bool:
+    return all(held.get(f) == incoming.get(f) for f in ('version', 'value', 'v', 'id', 'type')) and \
+        bool(held.get('l')) == bool(incoming.get('l')) and \
+        (held.get('strategies') or []) == (incoming.get('strategies') or [])
+
+
+# whether a feature that replaces another with its key can have another value, or lock, for some context. percentages are
+# worked out from the id, so with strategies that alone can change it (featurehub-protocol.yaml
+# repository.feature_changes)
+def _has_another_value(held: dict, incoming: dict) -> bool:
+    strategies = incoming.get('strategies') or []
+    return bool(held.get('l')) != bool(incoming.get('l')) or held.get('value') != incoming.get('value') or \
+        (held.get('strategies') or []) != strategies or (bool(strategies) and held.get('id') != incoming.get('id'))
+
+
+# where each feature goes: before is what is held, by key, and data the features arriving, one for each key. returns what
+# is held afterwards, and the keys the features account for, which a full set doesn't remove
+def _arrange(before: Dict[str, dict], data: List[dict], replaces: Replaces,
+             late: bool) -> Tuple[Dict[str, dict], Set[str]]:
+    keys_by_id = {f['id']: key for key, f in before.items() if f.get('id') is not None}
+    refused: Set[Any] = set()  # the ids of renamed features whose new key another feature keeps
+    while True:
+        after, kept = dict(before), set()
+        taken: Set[str] = set()  # keys that features have been renamed to, which a store doesn't know of
+        arriving: List[Tuple[dict, Optional[str]]] = []
+        # a feature whose id is held under another key has been renamed, and leaves that key. all of them do before any
+        # is given its new key, as they may have swapped
+        for feature in data:
+            key, feature_id = feature['key'], feature.get('id')
+            holds_it = feature_id is not None and before.get(key, {}).get('id') == feature_id
+            held_key = key if holds_it else keys_by_id.get(feature_id) if feature_id is not None else None
+            held = before.get(held_key) if held_key is not None else None
+            if late and held is not None and held['version'] == feature['version'] and \
+                    (held_key != key or held.get('type') != feature['type']):
+                kept.add(held_key)  # the store's copy is from before FeatureHub's
+                if held_key != key:
+                    taken.add(held_key)
+                continue
+            old_key = held_key if held_key != key else None
+            if old_key is not None:
+                if feature_id in refused or (held['version'] > feature['version'] and replaces is _never):
+                    kept.add(old_key)  # the second is a late update, from before it was renamed
+                    continue
+                after.pop(old_key, None)
+            arriving.append((feature, old_key))
+
+        for feature, old_key in arriving:
+            key = feature['key']
+            held = after.get(key)
+            if key in taken or (held is not None and held['version'] > feature['version'] and
+                                not replaces(held, feature)):
+                if old_key is not None:  # its new key isn't free, so neither key changes: arrange them again without it
+                    refused.add(feature['id'])
+                    break
+            elif held is None or not _is_same(held, feature):
+                after[key] = feature
+            kept.add(key)
+        else:
+            return after, kept
+
 
 # the fields a feature evaluated for a context keeps (feature-snapshot-protocol.yaml server.evaluation.with_context)
 _EVALUATED_FIELDS = ('id', 'key', 'l', 'version', 'type', 'fp', 'environmentId')
@@ -60,6 +125,36 @@ def _one_for_each_key(features: List[Any], shared_store: bool) -> List[dict]:
                     (shared_store and _another_feature(other, feature)):
                 chosen[feature['key']] = feature
     return list(chosen.values())
+
+
+# for an edge service that is sent the context: what it notifies the repository through, so that nothing that arrives late,
+# for an earlier context, is used (featurehub-protocol.yaml transport.context_of_features). from
+# FeatureHubRepository.receiver_for_context(). each method returns whether the repository took the notification
+class ContextReceiver:
+    def __init__(self, repository: 'FeatureHubRepository', number: int):
+        self._repository = repository
+        self._number = number
+
+    # must be called holding the repository's lock
+    def _superseded(self) -> bool:
+        return self._repository._context_number != self._number
+
+    # as FeatureHubRepository.notify(): features, feature, delete_feature, bye or failed
+    def notify(self, status: str, data: Any = None) -> bool:
+        return self._repository._notify_unless(self._superseded, status, data)
+
+    def mark_environment_stale(self) -> bool:
+        return self._repository._mark_environment_stale(self._superseded)
+
+
+# gives a repository the features of a request, unless superseded() (its context is no longer the current one). for
+# FeatureHub's own repository that is checked and applied in one step; one of your own, or one that overrides notify(),
+# is only notified. returns whether the features are those of the current context
+def _notify_features(repository: Any, features: List[Any], superseded: Callable[[], bool]) -> bool:
+    if getattr(repository.notify, '__func__', None) is FeatureHubRepository.notify:
+        return repository._notify_unless(superseded, 'features', features)
+    repository.notify('features', features)
+    return not superseded()
 
 
 class FeatureHubRepository(InternalFeatureRepository):
@@ -98,6 +193,14 @@ class FeatureHubRepository(InternalFeatureRepository):
         self._feature_listeners: Dict[str, list] = {}
         # while a notification is applied: (key, whether its value or lock changed) for each feature it changed
         self._changes: List[Tuple[str, bool]] = []
+        # FeatureHub has sent a full set: at all, and for the current context
+        self._featurehub_sent = False
+        self._featurehub_current = False
+        # the context has changed, and what is held is still the previous one's
+        self._awaiting_context = False
+        # the context of the last receiver_for_context(), and how many times it has changed
+        self._context_header = ''
+        self._context_number = 0
 
     def apply(self, strategies: List[RolloutStrategy], key: str, feature_id: str, context: ClientContext) -> Applied:
         return self._strategy_matcher.apply(strategies, key, feature_id, context)
@@ -109,7 +212,32 @@ class FeatureHubRepository(InternalFeatureRepository):
         # out of date, and a single feature may be a late update to the old one, so there the versions decide
         # (featurehub-protocol.yaml repository.update_rule_other_feature)
         replaces = _another_feature if source not in STORE_SOURCES else _never
-        self.__notify(status, data, source, replaces=replaces)
+        # a local file's features are for before FeatureHub's: as a full set they would now remove all of those that are
+        # not in the file (feature-store.yaml yaml.store.after_featurehub)
+        ignored = (lambda: self._featurehub_sent) if source == SOURCE_LOCAL_YAML_STORE else None
+        if not self.__notify(status, data, source, ignored, replaces):
+            log.warning("ignoring the local yaml file's features, as FeatureHub has sent its own")
+
+    # as notify(), for FeatureHub's own notifications, unless superseded() says that they are no longer wanted: asked and
+    # applied in one step. it is called holding the lock, so it must only look. returns whether it was applied
+    def _notify_unless(self, superseded: Callable[[], bool], status: str, data: Optional) -> bool:
+        return self.__notify(status, data, SOURCE_FEATUREHUB, superseded, _another_feature)
+
+    # for an edge service of your own that is sent the context (EdgeService.context_change()): the context whose
+    # x-featurehub header this is becomes the current one, the repository is Stale until its features arrive, and what
+    # is given to a receiver of any earlier context is ignored from now on. call it in context_change() (and with '' for
+    # what is fetched before there is a context), and have each request notify through the receiver of the context it
+    # was sent for. notify() on the repository itself counts as for the current context, whichever that is
+    def receiver_for_context(self, header: Optional[str]) -> ContextReceiver:
+        with self._lock:
+            changed = self._context_header != (header or '')
+            if changed:
+                self._context_header = header or ''
+                self._context_number += 1
+            receiver = ContextReceiver(self, self._context_number)
+            listeners = self.__change_context() if changed else []
+        self.__call_listeners(listeners, Readiness.Stale)
+        return receiver
 
     # for a store that is the only source (a read-only config): its full set replaces what is held, whatever the
     # versions and ids (feature-store.yaml read_only.repository.full_sets)
@@ -142,7 +270,9 @@ class FeatureHubRepository(InternalFeatureRepository):
         try:
             # listeners are called once the change is complete, outside the lock, so they see a consistent repository.
             # readiness first: a listener told the connection failed can rely on readiness already being Stale or Failed
-            self.__call_listeners(readiness_listeners, after)
+            for listener in readiness_listeners:
+                if self._readiness == after:  # a listener may have changed it, and all have then been told of that
+                    self.__call_listener(listener, after)
             for listeners in events:
                 self.__call_listeners(listeners)
             self.__tell_changes(changes, status != 'features' or had_features)
@@ -215,10 +345,17 @@ class FeatureHubRepository(InternalFeatureRepository):
 
         if status == 'features':
             if not isinstance(data, list):  # not a full set, so nothing is removed and readiness doesn't change
-                log.error("ignoring featurehub features that are not a list: %r", data)
+                log.error("ignoring featurehub features that are not a list: %s", type(data).__name__)
                 return False
-            self.__update_features(_one_for_each_key(data, source == SOURCE_REDIS_STORE), replaces)
+            # after a change of context the first full set replaces everything, whatever the versions: what is held was
+            # for the attributes before it (featurehub-protocol.yaml repository.update_rule_new_context)
+            self.__update_features(_one_for_each_key(data, source == SOURCE_REDIS_STORE),
+                                   _always if self._awaiting_context else replaces, full_set=True,
+                                   late=self._is_late(source, replaces))
             self._had_features = True
+            self._awaiting_context = False
+            if source not in STORE_SOURCES:
+                self._featurehub_sent = self._featurehub_current = True
             if self._readiness == Readiness.NotReady:
                 self._readiness = Readiness.Ready
             elif self._readiness == Readiness.Stale and not (self._connection_failed or self._environment_stale):
@@ -228,24 +365,49 @@ class FeatureHubRepository(InternalFeatureRepository):
             # readiness is broadcast only when it changes (the first Ready, and Stale -> Ready): it is not a change
             # notification (see register_features_changed_listener)
             return False
+        elif self._awaiting_context and self._had_features:
+            return False  # it would mix the new context's features with the previous one's, until its full set arrives
         elif status == 'feature':
-            self.__update_feature_state(data)
+            if _is_valid(data):
+                self.__update_features([data], late=self._is_late(source, replaces))
         elif status in ('delete_feature', 'deleteFeature'):
             self._delete_feature(data)
         return False
 
+    # whether a store's features may be older than ones held at the same version (repository.out_of_date_store). not for
+    # the only source of a read-only config
+    def _is_late(self, source: str, replaces: Replaces) -> bool:
+        return self._featurehub_current and source in STORE_SOURCES and replaces is _never
+
     def mark_environment_stale(self):
+        self._mark_environment_stale()
+
+    # returns False if superseded() says that it is no longer wanted
+    def _mark_environment_stale(self, superseded: Optional[Callable[[], bool]] = None) -> bool:
         with self._lock:
+            if superseded is not None and superseded():
+                return False
             if self._environment_stale:
-                return
+                return True
             self._environment_stale = True
-            changed = self._readiness == Readiness.Ready
-            if changed:
-                self._readiness = Readiness.Stale
-            readiness_listeners = list(self._readiness_listeners) if changed else []
+            readiness_listeners = self.__make_stale()
             listeners = list(self._environment_stale_listeners)
         self.__call_listeners(readiness_listeners, Readiness.Stale)
         self.__call_listeners(listeners)
+        return True
+
+    # must be called holding self._lock. what is held is now the previous context's. returns the listeners to tell
+    def __change_context(self) -> List[ReadinessListener]:
+        self._awaiting_context = True
+        self._featurehub_current = False
+        return self.__make_stale()
+
+    # must be called holding self._lock. Ready -> Stale, returning the listeners to tell
+    def __make_stale(self) -> List[ReadinessListener]:
+        if self._readiness != Readiness.Ready:
+            return []
+        self._readiness = Readiness.Stale
+        return list(self._readiness_listeners)
 
     # for a config that is started again after it was closed: its new connection hasn't failed, nor said that the
     # environment is stale, so features from it can make the repository Ready again. the features held stay. returns
@@ -363,57 +525,26 @@ class FeatureHubRepository(InternalFeatureRepository):
             return None
         return next((h for h in list(self.features.values()) if h.exists and h.id == data['id']), None)
 
-    def __update_features(self, data: List[dict], replaces: Replaces):
-        keys = set()
-        for feature_state in data:
-            if self.__update_feature_state(feature_state, replaces):
-                keys.add(feature_state['key'])
+    # applies one feature (or, with full_set, a set that everything else is removed for) by the update rules
+    # (featurehub-protocol.yaml repository.update_rule and renamed_feature). what is held afterwards is worked out first,
+    # so that each key is changed, and its listeners told, once. late says the features are a store's, and may be from
+    # before what FeatureHub has sent (out_of_date_store)
+    def __update_features(self, data: List[dict], replaces: Replaces = _never, full_set: bool = False,
+                          late: bool = False):
+        for feature in data:
+            if not isinstance(feature['version'], int):  # a JSON number is accepted and truncated
+                feature['version'] = int(feature['version'])
+        before = {key: h.internal_feature_state for key, h in self.features.items() if h.internal_feature_state}
+        after, kept = _arrange(before, data, replaces, late)
 
-        # a full set: features not in it have gone. their holders are kept (empty), as code and contexts may refer
-        # to them
-        for key, holder in list(self.features.items()):
-            if key not in keys and holder.exists:
-                holder.set_feature_state(None)
-                self._changes.append((key, True))
-
-    # applies the feature if it should replace the one held, returns False if the feature is invalid. replaces says
-    # whether it does so even with a lower version
-    def __update_feature_state(self, feature_state, replaces: Replaces = _never) -> bool:
-        if not _is_valid(feature_state):
-            return False
-        version = feature_state['version']
-        if not isinstance(version, int):  # a JSON number is accepted and truncated
-            feature_state['version'] = int(version)
-
-        key = feature_state['key']
-        holder = self.features.get(key)
-        if not holder:
-            self.features[key] = FeatureStateHolder(key, self, feature_state, None, None)
-            self._changes.append((key, True))
-            return True
-
-        held = holder.internal_feature_state
-        if not held:  # a key code had asked for, or one removed, now has a feature
-            self._changes.append((key, True))
-        else:
-            held_version = held.get('version')
-            if held_version > feature_state['version'] and not replaces(held, feature_state):
-                return True
-            # l is optional: absent or null is false
-            lock_changed = bool(held.get('l')) != bool(feature_state.get('l'))
-            # the same version is only replaced if something that matters differs: a server evaluated feature
-            # changes its value without a version change when the context changes
-            if held_version == feature_state['version'] and \
-                    all(held.get(f) == feature_state.get(f) for f in ('value', 'v', 'id', 'type')) and \
-                    not lock_changed:
-                return True
-            value_changed = lock_changed or \
-                any(held.get(f) != feature_state.get(f) for f in ('value', 'strategies'))
-            if value_changed or any(held.get(f) != feature_state.get(f) for f in ('version', 'v', 'id', 'type')):
-                self._changes.append((key, value_changed))
-
-        holder.set_feature_state(feature_state)
-        return True
+        # the holders of features that have gone are kept (empty), as code and contexts may refer to them
+        for key in list(dict.fromkeys([*(f['key'] for f in data), *before])):
+            old = before.get(key)
+            new = after.get(key) if key in kept or not full_set else None
+            if new is old or (new and old and _is_same(old, new)):
+                continue
+            self.feature(key).set_feature_state(new)
+            self._changes.append((key, old is None or new is None or _has_another_value(old, new)))
 
     # True once features have been received and are being served (Ready, or Stale: they may not be current, because a
     # context change is being fetched or the source has stopped for good). see readiness, connection_failed and
@@ -441,10 +572,7 @@ class FeatureHubRepository(InternalFeatureRepository):
         # the old features are still held and served while the new context's are fetched, so this is Stale (never
         # NotReady) until they arrive
         with self._lock:
-            changed = self._readiness == Readiness.Ready
-            if changed:
-                self._readiness = Readiness.Stale
-            listeners = list(self._readiness_listeners) if changed else []
+            listeners = self.__change_context()
         self.__call_listeners(listeners, Readiness.Stale)
 
     # interceptors are consulted in the order they were registered. one registered with allow_lock_override=False is
@@ -530,14 +658,6 @@ class FeatureHubRepository(InternalFeatureRepository):
             evaluated['v'] = applied.strategy_id
         return evaluated
 
+    # allows you to extract the internal state of value features out and store it outside the repository if you wish
     def extract_feature_state(self) -> list:
-        # allows you to extract the internal state of value features out and store it outside the repository
-        # if you wish
-        feats = []
-
-        for k, v in self.features.items():
-            data = v.internal_feature_state
-            if data:
-                feats.append(data)
-
-        return feats
+        return self._held_features()

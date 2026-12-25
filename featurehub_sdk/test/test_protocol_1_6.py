@@ -172,14 +172,14 @@ class SnapshotTest(TestCase):
                 _reply(handler, 200, json.dumps([_f(handler.path)]).encode(), ETag='"kwong"')
 
         async def check(config):
-            await config.new_context().user_key('ling').build()
+            await config.new_context().user_key('orm').attribute_values('plan', 'free').build()
             failing.append(True)
-            await config.new_context().user_key('orm').build()
+            await config.new_context().user_key('orm').attribute_values('plan', 'gold').build()
             self.assertEqual(config.repository().readiness, Readiness.Stale)
             failing.clear()
-            await config.new_context().user_key('ling').build()
+            await config.new_context().user_key('orm').attribute_values('plan', 'free').build()
             self.assertEqual(config.repository().readiness, Readiness.Ready)
-            self.assertIn('ling', config.repository().feature('orm').get_string)
+            self.assertIn('free', config.repository().feature('orm').get_string)
 
         with _Server(respond) as server:
             config = FeatureHubConfig(features_url=server.url + '/features', send_context=True)
@@ -208,23 +208,23 @@ class SameContextTest(TestCase):  # same-context-asked-again
         self.addCleanup(config.close)
         return config
 
-    async def _build(self, config, user):
-        context = await config.new_context().user_key(user).build()
+    async def _build(self, config, plan):
+        context = await config.new_context().user_key('orm').attribute_values('plan', plan).build()
         return context.feature('orm').get_string
 
     def test_it_waits_for_the_request_in_flight(self):
         async def check(config):
-            await self._build(config, 'ling')
+            await self._build(config, 'free')
             self.server.paths.clear()
             self.release.clear()
-            first = asyncio.create_task(self._build(config, 'orm'))
+            first = asyncio.create_task(self._build(config, 'gold'))
             while not self.server.paths:
                 await asyncio.sleep(0.01)
-            second = asyncio.create_task(self._build(config, 'orm'))
+            second = asyncio.create_task(self._build(config, 'gold'))
             await asyncio.sleep(0.05)
             self.assertFalse(second.done())
             self.release.set()
-            self.assertEqual([await first, await second], ['userkey=orm'] * 2)
+            self.assertEqual([await first, await second], ['plan=gold,userkey=orm'] * 2)
             self.assertEqual(len(self.server.paths), 1)
 
         for interval, passive in ((0, False), (30, False), (30, True)):
@@ -233,17 +233,17 @@ class SameContextTest(TestCase):  # same-context-asked-again
 
     def test_it_asks_again_after_a_failure_and_only_then(self):
         async def check(config):
-            await self._build(config, 'ling')
+            await self._build(config, 'free')
             self.server.paths.clear()
             self.status = 503
-            self.assertEqual(await self._build(config, 'orm'), 'userkey=ling')
+            self.assertEqual(await self._build(config, 'gold'), 'plan=free,userkey=orm')
             config.repository().feature('orm').get_string
             await asyncio.sleep(0.05)
             self.assertEqual(len(self.server.paths), 1)
             self.status = 200
-            self.assertEqual(await self._build(config, 'orm'), 'userkey=orm')
+            self.assertEqual(await self._build(config, 'gold'), 'plan=gold,userkey=orm')
             self.assertEqual(config.repository().readiness, Readiness.Ready)
-            self.assertEqual(await self._build(config, 'orm'), 'userkey=orm')  # held, so there is nothing to ask
+            self.assertEqual(await self._build(config, 'gold'), 'plan=gold,userkey=orm')  # held, so there is nothing to ask
             self.assertEqual(len(self.server.paths), 2)
 
         for interval, passive in ((0, False), (0, True), (30, False), (30, True)):
@@ -267,12 +267,12 @@ class SameContextTest(TestCase):  # same-context-asked-again
 
     def test_a_closed_poller_asks_once_and_stays_closed(self):
         async def check(config):
-            await self._build(config, 'ling')
+            await self._build(config, 'free')
             config.get_or_create_edge_service().close()
             self.status = 503
-            await self._build(config, 'orm')
+            await self._build(config, 'gold')
             self.status = 200
-            self.assertEqual(await self._build(config, 'orm'), 'userkey=orm')
+            self.assertEqual(await self._build(config, 'gold'), 'plan=gold,userkey=orm')
             self.assertTrue(config.get_or_create_edge_service().cancelled)
 
         asyncio.run(check(self._config(30)))

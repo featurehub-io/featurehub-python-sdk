@@ -11,8 +11,8 @@ import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
     InternalFeatureRepository, Readiness
-from featurehub_sdk.edge_service import EdgeService, parse_duration
-from featurehub_sdk.feature_store import FeatureStore, FeatureStoreTarget, environment_id_of
+from featurehub_sdk.edge_service import EdgeService, parse_duration, _error_trace
+from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, environment_id_of
 from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from typing import Dict, List, Callable, Optional
@@ -199,7 +199,10 @@ class FeatureHubConfig:
         self._client_eval = '*' in self._api_keys[0]
 
         # the path ends with a slash, so features can be added to it (a query string in the host is kept after it)
-        parts = urlsplit(self._edge_url)
+        try:
+            parts = urlsplit(self._edge_url)
+        except ValueError:  # its error can have the URL in it
+            raise ValueError('edge_url is not a valid URL') from None
         if not parts.path.endswith('/'):
             self._edge_url = urlunsplit(parts._replace(path=parts.path + '/'))
 
@@ -217,6 +220,9 @@ class FeatureHubConfig:
         self._repository = repository if repository is not None else FeatureHubRepository()
         self._stores: List[FeatureStore] = []
         self._attachments: List[_Attachment] = []
+        # the stores close() closes: those that attached, or may still. one that refused, or failed, may be another
+        # config's (feature-store.yaml store.provider_lifecycle)
+        self._own_stores: List[FeatureStore] = []
         # the store that supplies a read-only config's features, else None
         self._read_only_store: Optional[FeatureStore] = None
 
@@ -367,6 +373,8 @@ class FeatureHubConfig:
             raise
 
         if wait_for_ready is not None:
+            if self._only_request_failed():  # nothing more is coming, so there is nothing to wait for
+                wait_for_ready = time.monotonic() - started
             readiness = await asyncio.to_thread(self._wait_for_ready, remaining())
             stopped = self._repository.connection_failed or self._repository.environment_stale
             if readiness != Readiness.Ready and not (readiness == Readiness.Stale and stopped):
@@ -376,12 +384,14 @@ class FeatureHubConfig:
                                                   readiness)
                 raise FeatureHubNotReadyError(
                     f"no features were found in the store within {wait_for_ready}s, still looking" if self.is_read_only
+                    else "FeatureHub's features could not be fetched, and with a polling interval of 0 nothing asks "
+                         "again until init() is called again" if self._only_request_failed()
                     else f"FeatureHub did not become ready within {wait_for_ready}s, still trying", readiness)
 
         return self
 
-    # attaches a store, or waits for another init() that is doing so, or for it to be closed: the stores' features come before the connection's.
-    # only waits for as long as is left
+    # attaches a store, or waits for another init() that is doing so, or for it to be closed: the stores' features come
+    # before the connection's. only waits for as long as is left
     async def _attach(self, store: FeatureStore, target: FeatureStoreTarget,
                       remaining: Callable[[], Optional[float]]):
         while True:
@@ -404,6 +414,9 @@ class FeatureHubConfig:
     async def _attach_store(self, attachment: _Attachment, target: FeatureStoreTarget, timeout: Optional[float]):
         name = type(attachment.store).__name__
         attached = interrupted = False
+        with self._lock:
+            if not any(s is attachment.store for s in self._own_stores):
+                self._own_stores.append(attachment.store)
         try:
             async with asyncio.timeout(timeout) as limit:
                 await attachment.store.attach(target)
@@ -415,12 +428,17 @@ class FeatureHubConfig:
             if isinstance(err, TimeoutError) and limit.expired():
                 interrupted = True
                 log.warning("feature store %s has not answered yet, carrying on without waiting for it", name)
+            elif isinstance(err, FeatureStoreRefusedError):
+                log.error("carrying on without feature store %s: %s", name, err)
             else:
-                log.exception("failed to attach feature store %s, carrying on without it", name)
+                log.error("failed to attach feature store %s, carrying on without it: %s", name, _error_trace(err))
         finally:
             with self._lock:
                 closed = attachment not in self._attachments
-                if not attached and not closed:  # so the next init() tries again
+                if not attached and not interrupted:
+                    self._own_stores = [s for s in self._own_stores if s is not attachment.store]
+                    closed = False
+                if not attached and attachment in self._attachments:  # so the next init() tries again
                     self._attachments.remove(attachment)
                 # closed meanwhile, unless it has been started again and that is attaching it
                 closing = []
@@ -445,16 +463,31 @@ class FeatureHubConfig:
             if self._edge_service is not edge and not isinstance(edge, _NoEdgeService):
                 edge.close()
 
+    # with a polling interval of 0 nothing asks again after a request that failed (featurehub-protocol.yaml
+    # providers.initialisation.only_request_failed)
+    def _only_request_failed(self) -> bool:
+        edge = self._edge_service
+        return isinstance(edge, PollingEdgeService) and edge.only_request_failed
+
+    # with passive polling nothing reads a feature while this waits, so it asks for them again itself, once an interval
+    # (polling_transport.passive_polling.awaiting_features)
     def _wait_for_ready(self, timeout: float) -> Readiness:
         wait = getattr(self._repository, 'wait_for_ready', None)
+        edge = self._edge_service
         if wait is not None:
             deadline = time.monotonic() + timeout
-            readiness = wait(timeout)
+            if isinstance(edge, PollingEdgeService) and edge.passive:
+                while wait(min(max(deadline - time.monotonic(), 0), 0.1)) == Readiness.NotReady \
+                        and time.monotonic() < deadline and not self._closed:
+                    edge.refresh_if_stale()
+            readiness = wait(max(deadline - time.monotonic(), 0))
             # Stale only because a context change is in progress: wait for its features too, until the deadline
             while readiness == Readiness.Stale and not (self._repository.connection_failed or
                                                         self._repository.environment_stale) \
-                    and time.monotonic() < deadline:
+                    and time.monotonic() < deadline and not self._only_request_failed():
                 time.sleep(0.05)
+                if edge is not None:
+                    edge.refresh_if_stale()
                 readiness = self._repository.readiness
             return readiness
         # a repository of your own: check it until it is ready, or the time is up
@@ -595,8 +628,8 @@ class FeatureHubConfig:
         for attachment in closing:
             try:
                 attachment.store.close()
-            except Exception:
-                log.exception("failed to close feature store %s", type(attachment.store).__name__)
+            except Exception as err:
+                log.error("failed to close feature store %s: %s", type(attachment.store).__name__, _error_trace(err))
             finally:
                 with self._lock:
                     self._attachments = [a for a in self._attachments if a is not attachment]
@@ -611,7 +644,9 @@ class FeatureHubConfig:
         if edge is not None:
             edge.close()
         with self._lock:
-            closing = [_Attachment(store, closing=True) for store in self._ordered_stores()]
+            closing = [_Attachment(store, closing=True) for store in self._ordered_stores()
+                       if any(s is store for s in self._own_stores)]
+            self._own_stores = []
             # another close() may still be closing them
             self._attachments = [a for a in self._attachments if a.closing] + closing
         self._close_stores(closing)

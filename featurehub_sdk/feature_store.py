@@ -86,6 +86,11 @@ class FeatureStoreTarget:
         return self.features_url
 
 
+class FeatureStoreRefusedError(Exception):
+    """a store can't be used with the config it was given to. raised by attach(), with a message that is logged. the config
+    carries on without the store, and doesn't close it, as another config may be using it"""
+
+
 class FeatureStore:
     """the store contract. attach() loads the store's features into target.repository with
     notify('features', features, source=<its own source>) and, if it keeps a copy, follows the repository's raw feature

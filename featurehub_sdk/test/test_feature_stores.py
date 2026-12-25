@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import fakeredis
 
 from featurehub_sdk.feature_snapshot import features_sha
-from featurehub_sdk.feature_store import FeatureStoreTarget, SOURCE_FEATUREHUB, \
+from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStoreTarget, SOURCE_FEATUREHUB, \
     SOURCE_REDIS_STORE, PLACEHOLDER_ENVIRONMENT_ID
 from featurehub_sdk.featurehub_config import FeatureHubConfig
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
@@ -68,7 +68,7 @@ class RedisStoreTest(TestCase):
     def test_refuses_without_a_key_or_with_a_server_evaluated_key(self):
         for target in (FeatureStoreTarget(self.repo), FeatureStoreTarget(self.repo, 'http://edge/', 'default/a1b2c3/k')):
             store = RedisFeatureStore(self.redis)
-            with self.assertLogs('featurehub_sdk', level='ERROR'):
+            with self.assertRaises(FeatureStoreRefusedError):
                 asyncio.run(store.attach(target))
             self.assertFalse(store.connected)
 

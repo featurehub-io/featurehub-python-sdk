@@ -106,9 +106,6 @@ class FeatureHubRepositoryTest(unittest.TestCase):
         self.repo.notify('features', new_features)
         self.assertEqual(repo_feature.get_version, 2)
 
-        self.repo.not_ready()
-        self.assertEqual(self.repo.readiness, Readiness.Stale)
-
         lesser_features = [{'id': '1234', 'key': new_key,
                          'l': False, 'version': 1, 'type': 'NUMBER', 'value': 123.78, 'strategies': []}]
         self.repo.notify('features', lesser_features)
