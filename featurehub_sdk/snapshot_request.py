@@ -7,7 +7,7 @@ import urllib3
 from featurehub_sdk.edge_service import _encode_query, _env_seconds, _error_kind, _error_trace, _loggable_url, \
     _no_retries, _parameters_without, _pool_manager, _request_headers, _request_within, _split_url
 from featurehub_sdk.feature_snapshot import FeatureSnapshot, FeatureSnapshotFormatError, etag_for
-from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_features
+from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_current
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult
 
 log = logging.getLogger('featurehub_sdk')
@@ -125,10 +125,12 @@ class SnapshotRequest:
                     load(snapshot)
                     current = self.context_number == number
                 else:
-                    current = _notify_features(self._repository, snapshot.features,
-                                               lambda: self.context_number != number)
-                if not current:  # they are not the features of the context wanted now
-                    self._repository.not_ready()
+                    current = _notify_current(self._repository,
+                                              lambda: not wanted() or self.context_number != number,
+                                              'features', snapshot.features)
+                if not current:
+                    if wanted():  # they are not the features of the context wanted now
+                        self._repository.not_ready()
                     return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
                 # only kept once they are loaded, or a 304 would follow a failure and they would never be
                 with self._lock:

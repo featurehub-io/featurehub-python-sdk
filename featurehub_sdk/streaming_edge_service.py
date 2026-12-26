@@ -12,6 +12,7 @@ import time
 from featurehub_sdk.client_context import InternalFeatureRepository
 from featurehub_sdk.edge_service import EdgeService, PROTOCOL_SDK_VERSION, _edge_url, _env_number, _env_seconds, \
     _error_kind, _error_trace, _loggable_url, _no_retries, _pool_manager, _request, _request_headers
+from featurehub_sdk.featurehub_repository import _mark_current_stale, _notify_current
 from featurehub_sdk.version import sdk_version
 
 log = logging.getLogger('featurehub_sdk')
@@ -188,7 +189,8 @@ class _StreamingThread(threading.Thread):
                                 log.error("featurehub reported a failure, stopped streaming")
                                 self._fail()
                             elif event.event not in ('ack', 'error'):
-                                self._repository.notify(event.event, self._check_data(event.event, event.data))
+                                _notify_current(self._repository, self._is_closed, event.event,
+                                                self._check_data(event.event, event.data))
                                 if event.event == 'features' and lost_change:
                                     lost_change = False
                                     last_event_id = event.id
@@ -261,7 +263,11 @@ class _StreamingThread(threading.Thread):
     # a permanent failure: the repository is told, and nothing reconnects
     def _fail(self):
         self._failed = True
-        self._repository.notify("failed", None)
+        _notify_current(self._repository, self._is_closed, "failed")
+
+    # nothing it still brings is used once it is closed, as another connection may have replaced it
+    def _is_closed(self) -> bool:
+        return self._cancel
 
     # a 200 with no Content-Type is the stream; only one with another type (an HTML page from a gateway, say) is not
     @staticmethod
@@ -278,7 +284,7 @@ class _StreamingThread(threading.Thread):
         if isinstance(payload, dict) and 'edge.stale' in payload:
             log.warning("environment is stale, stopped requesting updates")
             self._stopped = True
-            self._repository.mark_environment_stale()
+            _mark_current_stale(self._repository, self._is_closed)
 
     # raises ValueError if the event should have features and they can't be read
     def _check_data(self, event, data):

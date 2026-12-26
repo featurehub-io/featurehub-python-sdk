@@ -441,13 +441,19 @@ class RedisFeatureStore(FeatureStore):
                     if not self._known_from_featurehub:
                         self._caught_up = True
                     behind = self._known_from_featurehub and not self._waiting
-                if behind:  # attaching couldn't read Redis, and FeatureHub's full set came meanwhile
-                    self._write([])
+                if self._last_features is None and stored is not None:
+                    self._last_features = stored[1]
+                # attaching couldn't read Redis, or write, and FeatureHub's full set has come. until that is written
+                # nothing is loaded (feature-store.yaml redis_store.attach.on_error.first_write_given_up)
+                if behind:
+                    if self._write([]) and self._last_sha is None:  # with what other processes have added
+                        self.refresh()
                     return
             if stored is None:
                 return
             sha, features = stored
-            self._last_features = features
+            if self._caught_up:
+                self._last_features = features
             with self._updates:
                 current = self._as_sent(_merge(self._unwritten, self._without_unremoved(features)))
             # not if FeatureHub has sent something since, which these would replace. writing that finds whether these
@@ -577,10 +583,13 @@ class RedisFeatureStore(FeatureStore):
             stored = self._read_features(pipe) if current else None
             with self._updates:
                 if not self._caught_up and self._known_from_featurehub:
-                    # the first time Redis is read: as attaching does, with everything FeatureHub has sent
+                    # the first write: as attaching does, with everything FeatureHub has sent. what it leaves out is
+                    # judged from the first read, as other processes may have added features since
+                    if self._last_features is None:
+                        self._last_features = stored or []
                     incoming = _merge(incoming, self._known)
                     known = {f['id'] for f in self._known}
-                    removed = removed | {f['id'] for f in stored or [] if f['id'] not in known}
+                    removed = removed | {f['id'] for f in self._last_features if f['id'] not in known}
             removed = removed | {f['id'] for f in stored or [] if _version(f) <= received.get(f['id'], -1)}
             self._removing += [f for f in stored or []
                                if f['id'] in removed or (deleted is not None and _is_same(f, deleted))]

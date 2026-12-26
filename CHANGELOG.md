@@ -163,7 +163,7 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.23.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.12.0
+        - aligned with featurehub-protocol.yaml 1.24.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.0
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
@@ -171,6 +171,8 @@
               a new one for another user
             - after a change of context the first full set of features replaces everything, whatever the versions, and
               until it arrives single updates don't change what is held. A listener that changes the context is safe
+            - once a connection is closed nothing it still brings is used, a rejection or a stale environment included, so
+              it can't undo what the connection that replaced it has fetched
             - a store's copy of a feature that FeatureHub has since renamed, or given another type, no longer undoes that
             - nothing logged, and no error, has a URL's query, user or password, an API key, a user's context or a
               feature's value in it, what urllib3 logs about the SDK's requests included. Of an error that a server answers
@@ -182,7 +184,7 @@
             - the Redis store: a set with nothing valid in it is ignored rather than removing every feature, a refresh
               keeps FeatureHub's renames, a full set removes features that could not be written earlier and keeps the
               newer version of one it is out of date for, and the first read that succeeds after Redis was unreachable
-              writes what FeatureHub has sent. A newer single feature that came before the first full set is kept
+              writes what FeatureHub has sent, trying again at each refresh until it succeeds. A newer single feature that came before the first full set is kept
             - a store that is already another config's is refused, with a `FeatureStoreRefusedError` that is logged, and
               a config closes only the stores that attached to it
             - a local YAML store is ignored, with a warning, once FeatureHub has sent its features, or a

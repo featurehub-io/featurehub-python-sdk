@@ -147,14 +147,26 @@ class ContextReceiver:
         return self._repository._mark_environment_stale(self._superseded)
 
 
-# gives a repository the features of a request, unless superseded() (its context is no longer the current one). for
+# gives a repository what a connection has brought, unless superseded(): its context is no longer the current one, or the
+# connection was closed, and another may have replaced it (featurehub-protocol.yaml transport.replaced_connection). for
 # FeatureHub's own repository that is checked and applied in one step; one of your own, or one that overrides notify(),
-# is only notified. returns whether the features are those of the current context
-def _notify_features(repository: Any, features: List[Any], superseded: Callable[[], bool]) -> bool:
+# is only notified. returns whether it was still wanted. superseded() is called holding the repository's lock, so it must
+# not wait for another
+def _notify_current(repository: Any, superseded: Callable[[], bool], status: str, data: Any = None) -> bool:
     if getattr(repository.notify, '__func__', None) is FeatureHubRepository.notify:
-        return repository._notify_unless(superseded, 'features', features)
-    repository.notify('features', features)
+        return repository._notify_unless(superseded, status, data)
+    if status != 'features' and superseded():
+        return False
+    repository.notify(status, data)
     return not superseded()
+
+
+# the same, for an environment that is stale
+def _mark_current_stale(repository: Any, superseded: Callable[[], bool]) -> None:
+    if getattr(repository.mark_environment_stale, '__func__', None) is FeatureHubRepository.mark_environment_stale:
+        repository._mark_environment_stale(superseded)
+    elif not superseded():
+        repository.mark_environment_stale()
 
 
 class FeatureHubRepository(InternalFeatureRepository):

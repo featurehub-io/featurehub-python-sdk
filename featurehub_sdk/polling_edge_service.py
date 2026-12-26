@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 
 from featurehub_sdk import edge_service
 from featurehub_sdk.edge_service import EdgeService, _error_trace
-from featurehub_sdk.featurehub_repository import FeatureHubRepository
+from featurehub_sdk.featurehub_repository import FeatureHubRepository, _mark_current_stale, _notify_current
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult, PollingRequest
 
 log = logging.getLogger('featurehub_sdk')
@@ -133,6 +133,8 @@ class PollingEdgeService(EdgeService):
                 # nothing that a request for an earlier context brings is used, a rejection included: the new context's
                 # finds out for itself (featurehub-protocol.yaml providers.context_change.requests.superseded)
                 return FetchResult(FetchOutcome.DISCARDED, status=result.status, context_number=result.context_number)
+            if self._cancel:  # closed meanwhile, and another connection may have replaced it
+                return FetchResult(FetchOutcome.DISCARDED, status=result.status, context_number=result.context_number)
             if result.outcome in (FetchOutcome.FEATURES, FetchOutcome.STALE):  # only a 200 or 236 body changes it
                 self._apply_poll_interval(result.poll_interval)
             if result.outcome == FetchOutcome.STALE:  # the environment will never change, so stop for good
@@ -142,10 +144,10 @@ class PollingEdgeService(EdgeService):
 
         if result.outcome == FetchOutcome.STALE:
             log.warning("environment is stale, stopped requesting updates")
-            self._repository.mark_environment_stale()
+            _mark_current_stale(self._repository, self._is_closed)
         elif result.outcome == FetchOutcome.REJECTED:
             try:
-                self._repository.notify("failed", None)
+                _notify_current(self._repository, self._is_closed, "failed")
             except Exception as err:  # a repository of your own: the key is rejected all the same
                 log.error("failed to tell the repository that featurehub rejected the API key: %s", _error_trace(err))
             with self._cond:
@@ -154,10 +156,13 @@ class PollingEdgeService(EdgeService):
                       self._request.loggable_url)
         return result
 
-    # closed while the request was in flight, so the response is no longer wanted
+    # whether it was closed while the request was in flight, so the response is no longer wanted. without self._cond, as
+    # the repository asks holding its own lock
+    def _is_closed(self) -> bool:
+        return self._cancel
+
     def _still_wanted(self) -> bool:
-        with self._cond:
-            return not self._cancel
+        return not self._cancel
 
     # FeatureHub's pollInterval replaces the interval, shorter or longer; with none the configured one applies again.
     # it never starts polling again when the configured interval is 0 (poll once)

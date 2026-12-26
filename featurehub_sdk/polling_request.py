@@ -10,7 +10,7 @@ import urllib3
 
 from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _error_kind, _error_trace, \
     _loggable_url, _no_retries, _pool_manager, _request_headers, _request_within, minimum_server_poll_interval
-from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_features
+from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_current
 from featurehub_sdk.version import sdk_version
 
 log = logging.getLogger('featurehub_sdk')
@@ -96,7 +96,7 @@ class PollingRequest:
 
 
     # fetches the features once. wanted() is asked once the response arrives: if it says no (polling was closed while
-    # the request was in flight), nothing is applied
+    # the request was in flight), nothing is applied. it is asked again as they are, so it must not wait for a lock
     def fetch(self, wanted: Callable[[], bool]) -> FetchResult:
         with self._lock:
             context, number = self._context, self._context_number
@@ -132,8 +132,10 @@ class PollingRequest:
 
             if resp.status == 200 or resp.status == 236:
                 features, poll_interval = self._read_features(json.loads(resp.data.decode('utf-8')))
-                if not _notify_features(self._repository, features, lambda: self.context_number != number):
-                    self._repository.not_ready()  # they are not the features of the context wanted now
+                if not _notify_current(self._repository, lambda: not wanted() or self.context_number != number,
+                                       'features', features):
+                    if wanted():  # they are not the features of the context wanted now
+                        self._repository.not_ready()
                     return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
 
                 # only keep the etag once the body has been processed, otherwise a bad body would be followed by
