@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Optional, Any, Dict, List
+from typing import Callable, Optional, Any, Dict, List
 import json
+import logging
+import math
 import urllib.parse
 import asyncio
 
-from featurehub_sdk.edge_service import EdgeService
+from featurehub_sdk.date_times import format_date_time
+from featurehub_sdk.edge_service import EdgeService, _error_trace, _loggable_key
 from featurehub_sdk.interceptors import InterceptorValue
 from featurehub_sdk.strategy_attribute_country_name import StrategyAttributeCountryName
 from featurehub_sdk.strategy_attribute_device_name import StrategyAttributeDeviceName
 from featurehub_sdk.strategy_attribute_platform_name import StrategyAttributePlatformName
+
+log = logging.getLogger('featurehub_sdk')
 
 
 class FeatureState:
@@ -190,10 +196,23 @@ class RolloutStrategy:
 class Applied:
     _matched: bool
     _value: Any
+    _strategy_id: Optional[str]
+    _split: bool
 
-    def __init__(self, matched: bool, value: Any):
+    # strategy_id is the id of the strategy that matched, and split whether it was a percentage rollout
+    def __init__(self, matched: bool, value: Any, strategy_id: Optional[str] = None, split: bool = False):
         self._matched = matched
         self._value = value
+        self._strategy_id = strategy_id
+        self._split = split
+
+    @property
+    def strategy_id(self) -> Optional[str]:
+        return self._strategy_id
+
+    @property
+    def split(self) -> bool:
+        return self._split
 
     @property
     def value(self):
@@ -204,13 +223,24 @@ class Applied:
         return self._matched
 
 
+class Readiness(Enum):
+    # NotReady: no features are held. Ready: features are held and current. Stale: features are held and served, but
+    # may not be current (a context change is being fetched, or the connection failed or the environment is stale -
+    # see the repository's connection_failed and environment_stale). Failed: final, the connection failed before any
+    # features were received
+    NotReady = 'NotReady'
+    Ready = 'Ready'
+    Stale = 'Stale'
+    Failed = 'Failed'
+
+
 class InternalFeatureRepository:
     # give me the raw feature from the repository level (top level features, no contexts)
     def feature(self, key: str) -> FeatureState:
         pass
 
-    # is there an interceptor for this feature value?
-    def find_interceptor(self, feature_value: str) -> Optional[InterceptorValue]:
+    # is there an interceptor for this feature value? for a locked feature, only one registered to override locks
+    def find_interceptor(self, feature_value: str, locked: bool = False) -> Optional[InterceptorValue]:
         pass
 
     # is the repo ready? has it had at least one set of features from any source?
@@ -221,15 +251,49 @@ class InternalFeatureRepository:
     def not_ready(self) -> bool:
         pass
 
+    # the detailed readiness state. repositories that only implement is_ready() report Ready or NotReady
+    @property
+    def readiness(self) -> Readiness:
+        return Readiness.Ready if self.is_ready() else Readiness.NotReady
+
+    # the source says the environment is stale and will send no further updates
+    def mark_environment_stale(self):
+        pass
+
+    # the connection updating the repository has permanently failed
+    @property
+    def connection_failed(self) -> bool:
+        return False
+
+    # the environment is stale: FeatureHub will send no more updates
+    @property
+    def environment_stale(self) -> bool:
+        return False
+
+    # listener(readiness) is called whenever readiness changes, and at once with the current readiness. repositories
+    # that don't support listeners never call it. each returns a function that removes the listener
+    def register_readiness_listener(self, listener) -> Callable[[], None]:
+        return lambda: None
+
+    # listener() is called once when the connection permanently fails
+    def register_connection_failed_listener(self, listener) -> Callable[[], None]:
+        return lambda: None
+
+    # listener() is called once when the environment goes stale
+    def register_environment_stale_listener(self, listener) -> Callable[[], None]:
+        return lambda: None
+
     def apply(self, strategies: List[RolloutStrategy], key: str, feature_id: str, context: "ClientContext") -> Applied:
         pass
 
-    def notify(self, cmd: str, data):
+    def notify(self, cmd: str, data: Optional):
         pass
 
 class ClientContext:
     """holds client context"""
-    _attributes: Dict[str, object]
+    # every attribute is a list of values, which can be of any type (strings, numbers, booleans, datetimes, enums...).
+    # they are kept as given, and converted to the type a strategy attribute needs when it is evaluated
+    _attributes: Dict[str, List[Any]]
     _repo: InternalFeatureRepository
     USER_KEY = 'userkey'
     SESSION = 'session'
@@ -242,50 +306,56 @@ class ClientContext:
         self._repository = repo
         self._attributes = {}
 
-    def user_key(self, value: str) -> ClientContext:
-        self._attributes[ClientContext.USER_KEY] = [value]
-        return self
+    def user_key(self, value: Any) -> ClientContext:
+        return self.attribute_values(ClientContext.USER_KEY, value)
 
-    def session_key(self, value: str) -> ClientContext:
-        self._attributes[ClientContext.SESSION] = [value]
-        return self
+    def session_key(self, value: Any) -> ClientContext:
+        return self.attribute_values(ClientContext.SESSION, value)
 
     def country(self, value: StrategyAttributeCountryName) -> ClientContext:
-        self._attributes[ClientContext.COUNTRY] = [value]
-        return self
+        return self.attribute_values(ClientContext.COUNTRY, value)
 
     def device(self, value: StrategyAttributeDeviceName) -> ClientContext:
-        self._attributes[ClientContext.DEVICE] = [value]
-        return self
+        return self.attribute_values(ClientContext.DEVICE, value)
 
     def platform(self, value: StrategyAttributePlatformName) -> ClientContext:
-        self._attributes[ClientContext.PLATFORM] = [value]
-        return self
+        return self.attribute_values(ClientContext.PLATFORM, value)
 
-    def version(self, version: str) -> ClientContext:
-        self._attributes[ClientContext.VERSION] = [version]
-        return self
+    def version(self, version: Any) -> ClientContext:
+        return self.attribute_values(ClientContext.VERSION, version)
 
-    def attribute_values(self, key: str, values: List[str]) -> ClientContext:
-        self._attributes[key] = values
+    # values is one value or a list (or tuple or set) of them, of any type. None removes the attribute
+    def attribute_values(self, key: str, values: Any) -> ClientContext:
+        if values is None:
+            self._attributes.pop(key, None)
+        elif isinstance(values, (list, tuple, set, frozenset)):
+            self._attributes[key] = list(values)
+        else:
+            self._attributes[key] = [values]
         return self
 
     def clear(self) -> ClientContext:
         self._attributes.clear()
         return self
 
-    def get_attr(self, key: str, default_value: Optional[str] = None) -> Optional[object]:
-        if key in self._attributes:
-            return self._attributes.get(key)[0]
+    # the first value of an attribute, or default_value if it isn't set or has no values
+    def get_attr(self, key: str, default_value: Optional[Any] = None) -> Optional[Any]:
+        values = self._attributes.get(key)
+        return values[0] if values else default_value
 
-        return default_value
+    # all the values of an attribute (a copy), or None if it isn't set
+    def get_attr_values(self, key: str) -> Optional[List[Any]]:
+        values = self._attributes.get(key)
+        return None if values is None else list(values)
 
+    # the session if set, else the userkey; several values are joined with ","
     @property
-    def default_percentage_key(self) -> str:
-        val = self.get_attr(ClientContext.SESSION) if self.get_attr(ClientContext.SESSION) \
-            else self.get_attr(ClientContext.USER_KEY)
-
-        return str(val) if val is not None else None
+    def default_percentage_key(self) -> Optional[str]:
+        for key in (ClientContext.SESSION, ClientContext.USER_KEY):
+            values = self.get_attr_values(key)
+            if values and (len(values) > 1 or values[0] not in (None, '')):
+                return ','.join('' if v is None else wire_value(v) for v in values)
+        return None
 
     def is_enabled(self, name: str) -> bool:
         return self.feature(name).is_enabled
@@ -326,15 +396,46 @@ class ClientContext:
         pass
 
 
+# gives a context its config's edge service as it is now, or None once the config is closed
+CurrentEdge = Callable[[], Optional[EdgeService]]
+
+
+# passive polling: a refresh that fails, a custom edge service's included, never fails the read that asked for it
+# (featurehub-protocol.yaml polling_transport.failed_refresh)
+def _refresh_if_stale(edge: EdgeService, current_edge: Optional[CurrentEdge]):
+    try:
+        if current_edge is not None:
+            edge = current_edge()
+        if edge is not None:  # it is None once the config is closed
+            edge.refresh_if_stale()
+    except Exception as err:
+        log.warning("failed to refresh featurehub features, using the ones held: %s", _error_trace(err))
+
+
+# closes an edge service whose config was closed while something was starting it, as that may have started it again
+def _close_if_replaced(edge: EdgeService, current_edge: Optional[CurrentEdge]):
+    if current_edge is not None and current_edge() is not edge:
+        edge.close()
+
+
 class ClientEvalFeatureContext(ClientContext):
     _edge: EdgeService
 
-    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService):
+    # with current_edge (every context a config makes has it), nothing is fetched once the config is closed
+    # (featurehub-protocol.yaml transport.one_connection), and a config started again is used from then on
+    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService,
+                 current_edge: Optional[CurrentEdge] = None):
         super().__init__(repo)
         self._edge = edge
+        self._get_edge = current_edge
 
     async def build(self) -> ClientContext:
-        await self._edge.poll()
+        edge = self._edge if self._get_edge is None else self._get_edge()
+        if edge is not None:
+            try:
+                await edge.poll()
+            finally:
+                _close_if_replaced(edge, self._get_edge)
         return self
 
     def build_sync(self) -> ClientContext:
@@ -343,38 +444,170 @@ class ClientEvalFeatureContext(ClientContext):
         return self
 
     def feature(self, name: str) -> FeatureState:
+        _refresh_if_stale(self._edge, self._get_edge)
         return self._repository.feature(name).with_context(self)
+
+
+# how a context attribute value is written when sent to FeatureHub (the protocol's wire_value)
+def wire_value(value: Any) -> str:
+    if isinstance(value, Enum):
+        value = value.value
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, float):
+        # as JavaScript's String(n) does
+        if math.isnan(value):
+            return 'NaN'
+        if math.isinf(value):
+            return 'Infinity' if value > 0 else '-Infinity'
+        # repr has the same digits as JavaScript, but it uses an exponent for other sizes, and pads it
+        if value == 0:
+            return '0'
+        if 1e-6 <= abs(value) < 1e21:
+            digits = format(Decimal(repr(value)), 'f')
+            return digits.rstrip('0').rstrip('.') if '.' in digits else digits
+        digits, exponent = repr(value).split('e')
+        return f"{digits}e{int(exponent):+d}"
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return wire_value(float(value))
+        return str(int(value)) if value == value.to_integral_value() else wire_value(float(value))
+    if isinstance(value, datetime):
+        # UTC to the second (any fraction dropped); a naive datetime is UTC, never local time
+        return format_date_time(value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc))
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+# encoded as JavaScript's encodeURIComponent does
+def _encode_component(value: str) -> str:
+    return urllib.parse.quote(value, safe="-_.!~*'()")
+
+
+# the x-featurehub header for server evaluated keys: for each attribute the encoded key + "=" + the encoded values
+# joined by ",", sorted and joined by ",". empty if there are no attributes
+def x_featurehub_header(attributes: Dict[str, Any]) -> str:
+    parts = []
+    for key, values in attributes.items():
+        if values is None:
+            continue
+        if not isinstance(values, (list, tuple)):
+            values = [values]
+        values = [wire_value(v) for v in values if v is not None]
+        if not values:
+            continue
+        parts.append(_encode_component(str(key)) + "=" + _encode_component(",".join(values)))
+    return ",".join(sorted(parts))
+
+
+# the attributes as they are sent to a source that is told the context: name -> its values as strings (wire_value),
+# userkey first. attributes with no values are left out
+def wire_attributes(attributes: Dict[str, Any]) -> Dict[str, List[str]]:
+    result: Dict[str, List[str]] = {}
+    for key in sorted(attributes, key=lambda k: k != ClientContext.USER_KEY):
+        values = attributes[key]
+        if values is None:
+            continue
+        if not isinstance(values, (list, tuple)):
+            values = [values]
+        values = [wire_value(v) for v in values if v is not None]
+        if values:
+            result[key] = values
+    return result
+
+
+class InvalidContextError(ValueError):
+    """an evaluation context with a value that is not a string, number, boolean or date-time (or a list of them)"""
+
+
+class AnotherUserError(InvalidContextError):
+    """a context for another user than the one whose features a config with a server evaluated key (or send_context)
+    has: it is for one user, ever. every other user needs a FeatureHubConfig of their own"""
+
+
+# the attribute names FeatureHub knows (the Edge API's StrategyAttributeWellKnownNames), recognised case-insensitively
+WELL_KNOWN_ATTRIBUTES = ('device', 'country', 'platform', 'userkey', 'session', 'version')
+
+_CONTEXT_VALUE_TYPES = (str, int, float, Decimal, bool, date, datetime, Enum)
+
+
+# an evaluation context in map form (as OpenFeature's, or a request's query parameters) as FeatureHub attributes
+# (featurehub-protocol.yaml encoding.evaluation_context): null values are skipped, targetingKey or userkey (in any case)
+# becomes userkey with its value stringified, the well known names are lowercased, and any other name is kept as it
+# is. userkey comes first. raises InvalidContextError for a value that is not allowed (an object, or a list holding one)
+def map_evaluation_context(context: Optional[Dict[str, Any]]) -> Dict[str, List[Any]]:
+    mapped: Dict[str, List[Any]] = {}
+    for key, value in (context or {}).items():
+        if value is None:
+            continue
+        values = list(value) if isinstance(value, (list, tuple)) else [value]
+        for v in values:
+            if v is not None and not isinstance(v, _CONTEXT_VALUE_TYPES):
+                raise InvalidContextError(f"context attribute {_loggable_key(key)} has a value that is not allowed: "
+                                          f"{type(v).__name__}")
+        values = [v for v in values if v is not None]
+        name = str(key)
+        if name.lower() in ('targetingkey', ClientContext.USER_KEY):
+            name = ClientContext.USER_KEY
+            values = [wire_value(v) for v in values]
+        elif name.lower() in WELL_KNOWN_ATTRIBUTES:
+            name = name.lower()
+        mapped[name] = values
+    return {k: mapped[k] for k in sorted(mapped, key=lambda k: k != ClientContext.USER_KEY)}
 
 
 class ServerEvalFeatureContext(ClientContext):
     # server eval feature context needs to evaluate the context on the server, so we need to wrap up the
     # context in a bunch of url encoded key value pairs and send it off to the edge service to be updated and
-    # refreshed
-    _old_header: Optional[str] = None
+    # refreshed.
+    # a FeatureHubConfig has ONE user, and one context, for all of these: they share the edge service and its repository,
+    # so building one with other attributes changes the features every other one reads. see the README
     _current_edge: Optional[EdgeService]
 
-    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService):
+    # current_edge is as ClientEvalFeatureContext's
+    def __init__(self, repo: InternalFeatureRepository, edge: EdgeService,
+                 current_edge: Optional[CurrentEdge] = None):
         super().__init__(repo)
         self._current_edge = edge
+        self._get_edge = current_edge
+        # the attributes last built, which it goes back to if other ones are refused
+        self._built: Dict[str, List[Any]] = {}
 
-    def _pick_first(self, v: object):
-        return v[0] if isinstance(v, list) else v
-
+    # raises AnotherUserError if its user key isn't that of the config's one user (none, or an empty one, is an
+    # anonymous user). nothing is requested, and the features stay as they are
     async def build(self) -> ClientContext:
-        new_header = "&".join("=".join((k, urllib.parse.quote(str(self._pick_first(v))))) for k,v in self._attributes.items())
+        new_header = x_featurehub_header(self._attributes)
+        # compared with the context the edge service has, not one this object last sent: another context may have
+        # changed it since, and then these attributes have to be fetched again
+        edge = self._current_edge if self._get_edge is None else self._get_edge()
+        if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
+            return self
+        if not edge.is_the_user(','.join(wire_attributes(self._attributes).get(ClientContext.USER_KEY, []))):
+            self._attributes = dict(self._built)
+            raise AnotherUserError("a server evaluated key is for one user, and this config already has another one's "
+                                   "features. close it, and create a new FeatureHubConfig for this user")
+        self._built = {name: list(values) for name, values in self._attributes.items()}
+        current = edge.context_header
 
-        if self._old_header is None and len(new_header) == 0:
-            await self._current_edge.poll()  # just make sure we have started
-        elif new_header != self._old_header: # make sure it changed
-            self._old_header = new_header
-
-            self._repository.not_ready()
-
-            await self._current_edge.context_change(new_header)
+        try:
+            if new_header == (current or '') and edge.same_attributes(wire_attributes(self._attributes)):
+                await edge.same_context()  # its features may still be on their way, or have failed to come
+            else:
+                edge.context_header = new_header
+                if edge._makes_repository_stale is not True:
+                    self._repository.not_ready()
+                await edge.context_change(new_header, wire_attributes(self._attributes))
+        finally:
+            _close_if_replaced(edge, self._get_edge)
 
         return self
 
     def build_sync(self) -> ClientContext:
         asyncio.run(self.build())
         return self
+
+    def feature(self, name: str) -> FeatureState:
+        _refresh_if_stale(self._current_edge, self._get_edge)
+        return super().feature(name)
 
