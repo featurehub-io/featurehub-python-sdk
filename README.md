@@ -271,6 +271,9 @@ least 5 seconds, otherwise a `ValueError` is raised. If the environment has a po
 replaces yours while FeatureHub sends it (the smallest, with several API keys; never one below 5 seconds), and yours
 applies again once it doesn't. It never starts polling again if your interval is 0.
 
+You can change this while your application runs: call `use_polling_edge_service()` again, then `await config.init()` to
+start the new connection. Contexts you already have carry on with it.
+
 Each polling request times out after 12 seconds, which can be changed with the environment variable
 `FEATUREHUB_POLLING_REQ_TIMEOUT`.
 
@@ -414,7 +417,8 @@ created by `config.new_context()` shares it. The SDK enforces the rule: the firs
 and `build()` raises an `AnotherUserError` (a `ValueError`) for a context with any other `user_key`. No request is made,
 and the features stay as they were. A context with no `user_key`, or an empty one, is an anonymous user, so signing in and
 signing out are changes of user too: set the `user_key` before the first `build()`. When a different user signs in, close
-the config and create a new one for them. The same goes for a `features_url` with `send_context=True`.
+the config and create a new one for them: calling `init()` on the closed one starts it again for the same user only. A
+`features_url` with `send_context=True` is for one user too.
 
 Create the context once, for your one user, and keep it. If that user's attributes change, change them on the same
 context and build it again:

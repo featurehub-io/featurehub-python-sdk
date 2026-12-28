@@ -11,7 +11,7 @@ import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
     InternalFeatureRepository, Readiness
-from featurehub_sdk.edge_service import EdgeService, parse_duration, _error_trace
+from featurehub_sdk.edge_service import EdgeService, parse_duration, _error_trace, _UserContext
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, environment_id_of
 from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
@@ -216,6 +216,10 @@ class FeatureHubConfig:
         # transport.one_connection)
         self._lock = threading.RLock()
         self._closed = False
+        # the one user, and their context, of a server evaluated key (or send_context)
+        self._user_context = _UserContext()
+        # the last edge service had been started, so the one that replaces it carries on
+        self._was_started = False
         self._headers = dict(headers) if headers else {}
         self._repository = repository if repository is not None else FeatureHubRepository()
         self._stores: List[FeatureStore] = []
@@ -358,6 +362,10 @@ class FeatureHubConfig:
                 # a rejected key, or a stale environment, was the last connection's
                 new_connection = getattr(self._repository, 'new_connection', None)
                 tell_listeners = new_connection() if new_connection is not None else None
+                # with a server evaluated key it is still for the same one user (featurehub-protocol.yaml
+                # providers.context_change.single_context.one_user_enforced.afterwards)
+                if self._features_url:
+                    self._user_context.new_connection()
             self._closed = False
         if tell_listeners is not None:
             tell_listeners()
@@ -500,7 +508,18 @@ class FeatureHubConfig:
     def _create_edge_service(self) -> EdgeService:
         # call to get the edge service method and then call that method with the parameters
         # we don't store this result as Server Evaluated clients need new
-        return self.edge_service_provider()(self._repository, self._api_keys, self._edge_url)
+        edge = self.edge_service_provider()(self._repository, self._api_keys, self._edge_url)
+        carry_on = getattr(edge, 'carry_on', None)
+        if carry_on is not None:
+            carry_on(self._user_context.header, self._user_context.attributes, self._was_started)
+        return edge
+
+    # must be called holding self._lock. returns the edge service to close, if there is one
+    def _take_edge_service(self) -> Optional[EdgeService]:
+        edge, self._edge_service = self._edge_service, None
+        if edge is not None and getattr(edge, 'was_started', True):
+            self._was_started = True
+        return edge
 
     # checks to see if we already have an edge service, and if we don't, ask the provider to create
     # one for us. once the config is closed it is one that never connects, until init() is called again
@@ -535,7 +554,7 @@ class FeatureHubConfig:
         # they have changed the provider, so close the edge service made by the last one
         with self._lock:
             self._edge_service_provider = edge_provider
-            edge, self._edge_service = self._edge_service, None
+            edge = self._take_edge_service()
         if edge is not None:
             edge.close()
 
@@ -620,7 +639,7 @@ class FeatureHubConfig:
 
         return ClientEvalFeatureContext(repository, edge_service, self._current_edge_service) \
             if self._client_eval else \
-            ServerEvalFeatureContext(repository, edge_service, self._current_edge_service)
+            ServerEvalFeatureContext(repository, edge_service, self._current_edge_service, self._user_context)
 
     # closes the stores of these, which are in self._attachments until each is closed: an init() that is starting again
     # waits for that, or its new attachment would be closed instead
@@ -640,7 +659,7 @@ class FeatureHubConfig:
     def close(self):
         with self._lock:
             self._closed = True
-            edge, self._edge_service = self._edge_service, None
+            edge = self._take_edge_service()
         if edge is not None:
             edge.close()
         with self._lock:

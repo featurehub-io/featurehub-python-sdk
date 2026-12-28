@@ -394,6 +394,10 @@ class StreamingEdgeClient(EdgeService):
         if thread.is_alive():
             thread.close()
 
+    @property
+    def was_started(self) -> bool:
+        return self._streaming_thread.ident is not None
+
     def client_evaluated(self):
         return self._client_evaluated
 

@@ -163,16 +163,21 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.24.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.0
+        - aligned with featurehub-protocol.yaml 1.26.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.1
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
               signing out included. Nothing is requested and the features stay as they were. Close the config and create
-              a new one for another user
+              a new one for another user: with a server evaluated key, one that is closed and started again is still for the
+              same user
             - after a change of context the first full set of features replaces everything, whatever the versions, and
               until it arrives single updates don't change what is held. A listener that changes the context is safe
             - once a connection is closed nothing it still brings is used, a rejection or a stale environment included, so
               it can't undo what the connection that replaced it has fetched
+            - contexts carry on when a connection is replaced (another mode is chosen, or the config is closed and started
+              again): the new one's first request has the user's current context, a change made while the config was closed
+              included, and reading a feature starts it if it polls passively. A custom edge service can do the same by
+              overriding `EdgeService.carry_on()`
             - a store's copy of a feature that FeatureHub has since renamed, or given another type, no longer undoes that
             - nothing logged, and no error, has a URL's query, user or password, an API key, a user's context or a
               feature's value in it, what urllib3 logs about the SDK's requests included. Of an error that a server answers

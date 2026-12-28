@@ -259,15 +259,6 @@ class OneUserTest(TestCase):  # another-user-refused
         context.build_sync()
         self.assertEqual(hub.contexts, [_header('free')])
 
-    def test_a_new_connection_may_be_for_another_user(self):
-        hub = _Hub(self)
-        config = _polling(self, hub)
-        config.new_context().user_key('orm').build_sync()
-        config.close()
-        asyncio.run(config.init())
-        config.new_context().user_key('kwong').build_sync()
-        self.assertEqual(hub.contexts[-1], 'userkey=kwong')
-
     def test_a_client_evaluated_key_is_for_any_number(self):
         config = _polling(self, _Hub(self), CLIENT_KEY)
         for user in ('orm', 'kwong', 'fiona'):

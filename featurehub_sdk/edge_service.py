@@ -344,24 +344,58 @@ def _request_headers(extra: Optional[Dict[str, str]], sdk_headers: Dict[str, str
     return headers
 
 
-class EdgeService:
-    # the x-featurehub header of the context last sent (see context_header)
-    _context_header: Optional[str] = None
-    # the user key of the one user whose features these are, '' for an anonymous one, or None until a context is built
-    _user: Optional[str] = None
-    _user_lock = threading.Lock()
-    # whether context_change() makes the repository Stale itself, in step with its own change of context. a context does
-    # it before calling the others
-    _makes_repository_stale = False
+# the one user of a config with a server evaluated key (or send_context), and the context last built for them. the config
+# keeps it, so that a connection that replaces another starts with it (featurehub-protocol.yaml
+# transport.replaced_connection.carry_on)
+class _UserContext:
+    def __init__(self):
+        self._lock = threading.Lock()
+        # the user key, '' for an anonymous user, or None until a context is built
+        self._user: Optional[str] = None
+        # the x-featurehub header, or None until a context is built, and the same attributes as name -> values
+        self.header: Optional[str] = None
+        self.attributes: Optional[Dict[str, List[str]]] = None
 
     # features evaluated for a context are for one user, ever: the first context built says who that is, and another
     # user's is refused (featurehub-protocol.yaml providers.context_change.single_context.one_user_enforced). returns
     # whether user is that user
     def is_the_user(self, user: str) -> bool:
-        with self._user_lock:
+        with self._lock:
             if self._user is None:
                 self._user = user
             return self._user == user
+
+    # returns whether it is another context than the last
+    def change(self, header: str, attributes: Dict[str, List[str]]) -> bool:
+        with self._lock:
+            changed = header != (self.header or '') or attributes != (self.attributes or {})
+            self.header, self.attributes = header, attributes
+            return changed
+
+    # a config that sends the context to your own server may be for another user once it is closed and started again
+    def new_connection(self) -> None:
+        with self._lock:
+            self._user = None
+
+
+class EdgeService:
+    # the x-featurehub header of the context last sent (see context_header)
+    _context_header: Optional[str] = None
+    # whether context_change() makes the repository Stale itself, in step with its own change of context. a context does
+    # it before calling the others
+    _makes_repository_stale = False
+
+    # it replaces a connection that was closed, and is for the same user: called before anything is fetched, with the
+    # context last built (as context_change() is given it), or None if there has been none. its first request should have
+    # that context. a context_header set here tells contexts that it is being fetched for, so nothing asks again.
+    # started: the one it replaces had been started, so reading a feature may start this one, if it polls passively
+    def carry_on(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]], started: bool):
+        pass
+
+    # whether anything has asked it to fetch
+    @property
+    def was_started(self) -> bool:
+        return True
 
     async def poll(self):
         pass

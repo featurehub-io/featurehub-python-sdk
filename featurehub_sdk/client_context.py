@@ -11,7 +11,7 @@ import urllib.parse
 import asyncio
 
 from featurehub_sdk.date_times import format_date_time
-from featurehub_sdk.edge_service import EdgeService, _error_trace, _loggable_key
+from featurehub_sdk.edge_service import EdgeService, _error_trace, _loggable_key, _UserContext
 from featurehub_sdk.interceptors import InterceptorValue
 from featurehub_sdk.strategy_attribute_country_name import StrategyAttributeCountryName
 from featurehub_sdk.strategy_attribute_device_name import StrategyAttributeDeviceName
@@ -565,43 +565,54 @@ class ServerEvalFeatureContext(ClientContext):
     # so building one with other attributes changes the features every other one reads. see the README
     _current_edge: Optional[EdgeService]
 
-    # current_edge is as ClientEvalFeatureContext's
+    # current_edge is as ClientEvalFeatureContext's, and user_context is the config's
     def __init__(self, repo: InternalFeatureRepository, edge: EdgeService,
-                 current_edge: Optional[CurrentEdge] = None):
+                 current_edge: Optional[CurrentEdge] = None, user_context: Optional[_UserContext] = None):
         super().__init__(repo)
         self._current_edge = edge
         self._get_edge = current_edge
+        if user_context is None:  # not made by a config: contexts with the same edge service have the same user
+            user_context = edge.__dict__.setdefault('_user_context', _UserContext())
+        self._user_context = user_context
         # the attributes last built, which it goes back to if other ones are refused
         self._built: Dict[str, List[Any]] = {}
 
     # raises AnotherUserError if its user key isn't that of the config's one user (none, or an empty one, is an
     # anonymous user). nothing is requested, and the features stay as they are
     async def build(self) -> ClientContext:
-        new_header = x_featurehub_header(self._attributes)
-        # compared with the context the edge service has, not one this object last sent: another context may have
-        # changed it since, and then these attributes have to be fetched again
-        edge = self._current_edge if self._get_edge is None else self._get_edge()
-        if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
-            return self
-        if not edge.is_the_user(','.join(wire_attributes(self._attributes).get(ClientContext.USER_KEY, []))):
+        new_header, attributes = x_featurehub_header(self._attributes), wire_attributes(self._attributes)
+        if not self._user_context.is_the_user(','.join(attributes.get(ClientContext.USER_KEY, []))):
             self._attributes = dict(self._built)
             raise AnotherUserError("a server evaluated key is for one user, and this config already has another one's "
                                    "features. close it, and create a new FeatureHubConfig for this user")
         self._built = {name: list(values) for name, values in self._attributes.items()}
-        current = edge.context_header
+        # before asking which connection there is, so that one that replaces it from now on starts with this context
+        changed = self._user_context.change(new_header, attributes)
 
-        try:
-            if new_header == (current or '') and edge.same_attributes(wire_attributes(self._attributes)):
-                await edge.same_context()  # its features may still be on their way, or have failed to come
-            else:
-                edge.context_header = new_header
-                if edge._makes_repository_stale is not True:
+        replaced = None
+        while True:
+            edge = self._current_edge if self._get_edge is None else self._get_edge()
+            if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
+                if changed and replaced is None:  # but they are not for these attributes
                     self._repository.not_ready()
-                await edge.context_change(new_header, wire_attributes(self._attributes))
-        finally:
-            _close_if_replaced(edge, self._get_edge)
-
-        return self
+                return self
+            if edge is replaced:
+                return self
+            try:
+                # compared with the context the edge service has, not one this object last sent: another context may
+                # have changed it since, and then these attributes have to be fetched again
+                if new_header == (edge.context_header or '') and edge.same_attributes(attributes):
+                    await edge.same_context()  # its features may still be on their way, or have failed to come
+                elif replaced is not None and edge.context_header is not None:
+                    await edge.same_context()  # changed again meanwhile: the newest context's features are waited for
+                else:
+                    edge.context_header = new_header
+                    if edge._makes_repository_stale is not True:
+                        self._repository.not_ready()
+                    await edge.context_change(new_header, attributes)
+            finally:
+                _close_if_replaced(edge, self._get_edge)
+            replaced = edge  # if it has been, the features are the new connection's to bring
 
     def build_sync(self) -> ClientContext:
         asyncio.run(self.build())

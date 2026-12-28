@@ -96,6 +96,8 @@ class PollingEdgeService(EdgeService):
         self._client_eval = bool(api_keys) and '*' in api_keys[0]
         # poll() (or a context change) has started polling, so update_interval() may start it again
         self._started = False
+        # reading a feature starts it, if it is passive, as the connection it replaces had been started
+        self._carries_on = False
         # start() has been called
         self._connected = False
         # closed, but fetching once for a context change: once that is done it is closed again
@@ -307,8 +309,20 @@ class PollingEdgeService(EdgeService):
             return
         with self._cond:
             self._forget_dead_worker()
-            if self._started and self._needs_refresh():
+            if self._carries_on and not self._started:
+                self._poll()
+            elif self._started and self._needs_refresh():
                 self._request_fetch()
+
+    def carry_on(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]], started: bool):
+        with self._cond:
+            self._carries_on = started
+            if header is not None:
+                self._request.change_context(header, attributes)
+
+    @property
+    def was_started(self) -> bool:
+        return self._started or self._carries_on
 
     # fetches the features (on the worker thread) and waits for them, starting polling if it isn't running.
     # if the interval is zero, this will just issue a get updates and stop. passive polling only fetches the first
