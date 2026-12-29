@@ -1,12 +1,16 @@
-# featurehub-protocol.yaml 1.28.0 and 1.28.1: each test names the conformance check or rule it is for
+# featurehub-protocol.yaml 1.28.0 to 1.28.2: each test names the conformance check or rule it is for
 import asyncio
 import contextlib
 import io
+import json
+import threading
+import time
 from unittest import TestCase
 from unittest.mock import patch
 
 import redis
 
+from featurehub_sdk.client_context import Readiness
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStoreTarget
 from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_config import FeatureHubConfig, FeatureHubNotReadyError
@@ -15,6 +19,8 @@ from featurehub_sdk.polling_edge_service import PollingEdgeService
 from featurehub_sdk.redis_store import RedisFeatureStore
 from featurehub_sdk.streaming_edge_service import StreamingEdgeClient
 from featurehub_sdk.test import test_protocol_1_22 as before  # its test cases aren't imported, or they would run again
+from featurehub_sdk.test.test_protocol_1_13 import CLIENT_KEY, SERVER_KEY, _f, _header
+from featurehub_sdk.test.test_protocol_1_25 import _orm
 
 SECRETS = ('pastrykey', 'tofu-pw', 'tofu-query', 'juad-header')
 SERVER = 'default/ling/pastrykey'
@@ -137,13 +143,21 @@ class StackTracesTest(TestCase):  # stack-traces
 
 class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that is not a valid URL
     SECRETS = (*SECRETS, 'char-siu')
-    HOSTS = ('ling:tofu-pw?q=tofu-query', '//ling:tofu-pw@/?q=tofu-query', 'http://ling:tofu-pw@h:char-siu/?q=tofu-query',
+    HOSTS = ('ling:tofu-pw?q=tofu-query', '//ling:tofu-pw@/?q=tofu-query',
+             'http://ling:tofu-pw@h:char-siu/?q=tofu-query',
              'http://[ling:tofu-pw?q=tofu-query', 'http://ling:tofu-pw@[::char-siu]/?q=tofu-query',
-             'http://ling:tofu-pw@h:99999/?q=tofu-query', 'http://ling:tofu-pw@/?q=tofu-query', 'kwong://ling:tofu-pw@h/',
+             'http://ling:tofu-pw@h:99999/?q=tofu-query', 'http://ling:tofu-pw@/?q=tofu-query',
+             'kwong://ling:tofu-pw@h/',
              'http://ling:tofu-pw@char-siu char-siu/',
              'http://ling:tofu-pw@' + 'kwong' * 60 + '/', 'kwong', ' ',
              SERVER,
-             'http://ling:tofu-pw@h\r\nX: char-siu/', 'http://ling:tofu-pw@หลิงหลิง..char-siu/')
+             'http://ling:tofu-pw@h\r\nX: char-siu/', 'http://ling:tofu-pw@หลิงหลิง..char-siu/',
+             # with no http:// or https://
+             'fiona.invalid', 'fiona.invalid/?q=tofu-query', 'ling:tofu-pw@fiona.invalid',
+             'ling:tofu-pw@fiona.invalid:8080/chago?q=tofu-query', '//ling:tofu-pw@fiona.invalid/chago',
+             # a password and no host name, so that the password is read as the port
+             'http://ling:tofu-pw/chago', 'https://ling:tofu-pw/chago?q=tofu-query', 'http://ling:tofu-pw',
+             'http://:tofu-pw/chago', 'ling:tofu-pw/chago')
 
     def setUp(self):
         before.LogsTest.setUp(self)
@@ -183,3 +197,139 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
                             text.seek(0)
                         lines = [*logged.splitlines(), *written.splitlines(), *(_recorded(err) if err else [])]
                         self.assertEqual([line[:200] for line in lines if any(s in line for s in self.SECRETS)], [])
+
+
+# Python's own init() is what a provider's initialisation would be: there is no OpenFeature provider yet
+class AlreadyRunningTest(TestCase):  # already-running
+    MODES = (('stream', CLIENT_KEY), ('active', CLIENT_KEY), ('passive', CLIENT_KEY),
+             ('active', SERVER_KEY), ('passive', SERVER_KEY))
+
+    def _config(self, mode, key, first=None, stale=False):
+        def answer(handler):
+            if first is not None and len(self.hub.contexts) == 1:
+                first.wait(5)
+            features = [_f(handler.headers.get('x-featurehub') or 'kwong')]
+            if mode == 'stream':
+                return 200, b'event: features\ndata: ' + json.dumps(features).encode() + b'\n\n' + (
+                    b'event: config\ndata: {"edge.stale": true}\n\n' if stale else b'')
+            return 236 if stale else 200, [{'id': 'e', 'features': features}]
+        self.hub = before._Hub(self, answer, 'text/event-stream')  # polling doesn't look at it
+        config = FeatureHubConfig(self.hub.url, [key])
+        self.addCleanup(config.close)
+        if mode == 'stream':
+            with patch.dict('os.environ', {'FEATUREHUB_SSE_INITIAL_RETRY_DELAY': '30s'}):
+                config.get_or_create_edge_service()
+        else:
+            config.use_polling_edge_service(30, passive=mode == 'passive')
+        return config
+
+    # the features are older than the polling interval
+    def _interval_passes(self, config, mode):
+        if mode == 'passive':
+            config.get_or_create_edge_service()._last_fetch -= 100
+
+    def _init_again(self, config, mode, requests):
+        edge = config.get_or_create_edge_service()
+        for wait in (None, 1):
+            self._interval_passes(config, mode)
+            asyncio.run(config.init(wait_for_ready=wait))
+            time.sleep(0.1)
+            self.assertEqual(len(self.hub.contexts), requests)
+        self.assertIs(config.get_or_create_edge_service(), edge)
+
+    def _started(self, mode, key, **how):
+        config = self._config(mode, key, **how)
+        context = _orm(config)
+        if key == SERVER_KEY:
+            context.build_sync()
+        asyncio.run(config.init(wait_for_ready=5))
+        self.assertEqual(len(self.hub.contexts), 1)
+        return config, context
+
+    def test_running(self):
+        for mode, key in self.MODES:
+            with self.subTest(mode, client='*' in key):
+                config, _ = self._started(mode, key)
+                self._init_again(config, mode, 1)
+                self.assertEqual(config.repository().readiness, Readiness.Ready)
+
+    def test_features_after_the_first_had_timed_out(self):
+        for mode, key in self.MODES:
+            with self.subTest(mode, client='*' in key):
+                released = threading.Event()
+                self.addCleanup(released.set)
+                config = self._config(mode, key, first=released)
+                with self.assertRaises(FeatureHubNotReadyError):
+                    asyncio.run(config.init(wait_for_ready=0.2))
+                released.set()
+                self.assertEqual(config.repository().wait_for_ready(5), Readiness.Ready)
+                edge = config.get_or_create_edge_service()
+                if mode != 'stream':  # the features are held a moment before the request has ended
+                    with edge._cond:
+                        self.assertTrue(edge._cond.wait_for(lambda: edge._last_fetch is not None, 5))
+                self._init_again(config, mode, 1)
+
+    def test_updates_have_stopped_for_good(self):
+        for mode, key in self.MODES:
+            with self.subTest(mode, client='*' in key):
+                config, _ = self._started(mode, key, stale=True)
+                deadline = time.monotonic() + 5
+                while not config.environment_stale and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(config.environment_stale)
+                self._init_again(config, mode, 1)
+
+    # init() is a documented way to connect again: one request, with the user's current context. passive polling needs
+    # none until a flag is read after the interval
+    def test_the_connection_alone_was_closed(self):
+        for mode, key in self.MODES:
+            with self.subTest(mode, client='*' in key):
+                config, context = self._started(mode, key)
+                expected = [None]
+                if key == SERVER_KEY:
+                    context.attribute_values('plan', 'paid').build_sync()
+                    expected = [_header('free'), _header('paid')]
+                if mode != 'passive':
+                    expected.append(expected[-1])
+                edge = config.get_or_create_edge_service()
+                edge.close()
+                if mode == 'stream':
+                    edge._streaming_thread.join(5)
+                asyncio.run(config.init(wait_for_ready=5))
+                deadline = time.monotonic() + 5
+                while len(self.hub.contexts) < len(expected) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self._init_again(config, mode, len(expected))
+                self.assertEqual(self.hub.contexts, expected)
+                if mode == 'passive':
+                    self._interval_passes(config, mode)
+                    for _ in range(3):
+                        context.feature('ling-orm')
+                    time.sleep(0.1)
+                    self.assertEqual(self.hub.contexts, expected + expected[-1:])
+
+    # the same user's plan changes, with the interval passed and flags being read while it does
+    def test_a_changed_plan_makes_one_request(self):
+        for mode in ('active', 'passive'):
+            with self.subTest(mode):
+                config, context = self._started(mode, SERVER_KEY)
+                self._interval_passes(config, mode)
+                answer, asked, release = self.hub.answer, threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+
+                def slowly(handler):
+                    asked.set()
+                    release.wait(5)
+                    return answer(handler)
+                self.hub.answer = slowly
+                context.attribute_values('plan', 'paid')
+                changing = threading.Thread(target=context.build_sync, daemon=True)
+                changing.start()
+                self.assertTrue(asked.wait(5))
+                for _ in range(3):
+                    context.feature('ling-orm')
+                release.set()
+                changing.join(5)
+                self.assertEqual(context.feature('ling-orm').get_string, _header('paid'))
+                time.sleep(0.1)
+                self.assertEqual(self.hub.contexts, [_header('free'), _header('paid')])
