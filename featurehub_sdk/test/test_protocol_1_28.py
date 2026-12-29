@@ -1,5 +1,7 @@
-# featurehub-protocol.yaml 1.28.0: each test names the conformance check or rule it is for
+# featurehub-protocol.yaml 1.28.0 and 1.28.1: each test names the conformance check or rule it is for
 import asyncio
+import contextlib
+import io
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -131,3 +133,53 @@ class StackTracesTest(TestCase):  # stack-traces
             frames.append(tb.tb_frame.f_code.co_name)
             tb = tb.tb_next
         self.assertEqual(frames[-1], 'provider')
+
+
+class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that is not a valid URL
+    SECRETS = (*SECRETS, 'char-siu')
+    HOSTS = ('ling:tofu-pw?q=tofu-query', '//ling:tofu-pw@/?q=tofu-query', 'http://ling:tofu-pw@h:char-siu/?q=tofu-query',
+             'http://[ling:tofu-pw?q=tofu-query', 'http://ling:tofu-pw@[::char-siu]/?q=tofu-query',
+             'http://ling:tofu-pw@h:99999/?q=tofu-query', 'http://ling:tofu-pw@/?q=tofu-query', 'kwong://ling:tofu-pw@h/',
+             'http://ling:tofu-pw@char-siu char-siu/',
+             'http://ling:tofu-pw@' + 'kwong' * 60 + '/', 'kwong', ' ',
+             SERVER,
+             'http://ling:tofu-pw@h\r\nX: char-siu/', 'http://ling:tofu-pw@หลิงหลิง..char-siu/')
+
+    def setUp(self):
+        before.LogsTest.setUp(self)
+        self.output = io.StringIO()
+        for redirect in (contextlib.redirect_stdout(self.output),
+                         contextlib.redirect_stderr(self.output)):
+            redirect.__enter__()
+            self.addCleanup(redirect.__exit__, None, None, None)
+
+    def _use(self, host, how):
+        if how == 'update':
+            return FeatureUpdater(host, CLIENT, HEADERS, timeout=0.3).update('ling', value='kwong')
+        if how == 'update url':
+            return FeatureUpdater(host, CLIENT).url('ling')
+        if how == 'snapshot':
+            config = FeatureHubConfig(features_url=host, send_context=True, headers=HEADERS)
+        else:
+            config = FeatureHubConfig(host, [CLIENT if how == 'stream' else SERVER], headers=HEADERS)
+        self.addCleanup(config.close)
+        if how != 'stream':
+            config.use_polling_edge_service(0)
+        try:
+            asyncio.run(config.init(wait_for_ready=0.1))
+        finally:
+            config.close()
+
+    def test_nothing_secret_is_written(self):
+        with patch('featurehub_sdk.polling_request.PollingRequest.TIMEOUT', 0.3), \
+                patch('featurehub_sdk.snapshot_request.SnapshotRequest.TIMEOUT', 0.3):
+            for how in ('poll', 'snapshot', 'stream', 'update', 'update url'):
+                for host in self.HOSTS:
+                    with self.subTest(how, host=host):
+                        err = _raised(lambda: self._use(host, how))
+                        logged, written = self.logs.getvalue(), self.output.getvalue()
+                        for text in (self.logs, self.output):
+                            text.truncate(0)
+                            text.seek(0)
+                        lines = [*logged.splitlines(), *written.splitlines(), *(_recorded(err) if err else [])]
+                        self.assertEqual([line[:200] for line in lines if any(s in line for s in self.SECRETS)], [])
