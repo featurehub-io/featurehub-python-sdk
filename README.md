@@ -271,8 +271,9 @@ least 5 seconds, otherwise a `ValueError` is raised. If the environment has a po
 replaces yours while FeatureHub sends it (the smallest, with several API keys; never one below 5 seconds), and yours
 applies again once it doesn't. It never starts polling again if your interval is 0.
 
-You can change this while your application runs: call `use_polling_edge_service()` again, then `await config.init()` to
-start the new connection. Contexts you already have carry on with it.
+You can change this while your application runs: call `use_polling_edge_service()` again, which closes the connection,
+then `await config.init()` to start the new one. Contexts you already have carry on with it. `await context.build()`
+starts it too and, with passive polling, so does reading a feature. After `config.close()` only `init()` connects again.
 
 Each polling request times out after 12 seconds, which can be changed with the environment variable
 `FEATUREHUB_POLLING_REQ_TIMEOUT`.
@@ -527,6 +528,11 @@ asyncio.run(config.init())
 
 It also takes a `url`, a key `prefix` (default `featurehub`), and how often to check for other processes' writes
 (`refresh_interval`, in seconds: more than 0, and 5 minutes by default).
+
+The SDK keeps URLs, API keys and passwords out of what it logs and raises. A Redis client that you create is yours to
+look after, though: its `repr()` has the password, which an error reporter can send if the client is a local variable in
+your code. redis-py also has loggers of its own: at debug level `push_response` writes the messages that Redis pushes, and
+those under `redis` write what a credential provider you give the client reports.
 
 If Redis can't be reached, the store logs it and your application carries on with FeatureHub's features. If Redis loses
 the features (it is flushed, for example), the next update from FeatureHub writes them all again. Only FeatureHub's own

@@ -587,13 +587,13 @@ class ServerEvalFeatureContext(ClientContext):
                                    "features. close it, and create a new FeatureHubConfig for this user")
         self._built = {name: list(values) for name, values in self._attributes.items()}
         # before asking which connection there is, so that one that replaces it from now on starts with this context
-        changed = self._user_context.change(new_header, attributes)
+        number = self._user_context.change(new_header, attributes)
 
         replaced = None
         while True:
             edge = self._current_edge if self._get_edge is None else self._get_edge()
             if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
-                if changed and replaced is None:  # but they are not for these attributes
+                if self._user_context.mark(number):  # but they are not for these attributes
                     self._repository.not_ready()
                 return self
             if edge is replaced:
@@ -609,7 +609,11 @@ class ServerEvalFeatureContext(ClientContext):
                     edge.context_header = new_header
                     if edge._makes_repository_stale is not True:
                         self._repository.not_ready()
-                    await edge.context_change(new_header, attributes)
+                    try:
+                        await edge.context_change(new_header, attributes)
+                    finally:
+                        if edge._replaced is not True:  # if it was, it may have done nothing
+                            self._user_context.mark(number)
             finally:
                 _close_if_replaced(edge, self._get_edge)
             replaced = edge  # if it has been, the features are the new connection's to bring

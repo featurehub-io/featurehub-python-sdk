@@ -269,7 +269,8 @@ class YamlErrorsTest(TestCase):  # errors-in-logs
     def test_files_that_cannot_be_read(self):
         for text in ('flagValues:\n  chago: *always-wonder\n', 'flagValues:\n  always-wonder: 1\n  always-wonder: 2\n',
                      'flagValues:\n  chago: "always-wonder\n', 'flagValues:\n  chago: !always-wonder 1\n',
-                     'always-wonder\n', 'flagValues: always-wonder\n'):
+                     'always-wonder\n', 'flagValues: always-wonder\n',
+                     '%always-wonder 1\n---\nflagValues:\n  chago: 1\n'):
             with self.subTest(text):
                 with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as file:
                     file.write(text)

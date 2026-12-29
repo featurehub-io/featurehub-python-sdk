@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Any, Dict, Optional
 
 from featurehub_sdk.edge_service import _edge_url, _encode_component, _error_kind, _loggable_key, _pool_manager, \
-    _request_headers, _request_within
+    _request_headers, _request_within, _without_secrets
 
 log = logging.getLogger('featurehub_sdk')
 
@@ -72,6 +72,7 @@ class FeatureUpdater:
     # how long (in seconds) an update may take before it is abandoned
     TIMEOUT = 3.0
 
+    @_without_secrets
     def __init__(self, edge_url: str, api_key: str, headers: Optional[Dict[str, str]] = None,
                  timeout: Optional[float] = None):
         if not edge_url or not api_key:

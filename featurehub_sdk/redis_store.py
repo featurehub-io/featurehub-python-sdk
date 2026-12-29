@@ -20,7 +20,7 @@ try:
 except ImportError as e:  # pragma: no cover - only without the extra
     raise ImportError("featurehub_sdk.redis_store needs redis-py: install featurehub-sdk[redis]") from e
 
-from featurehub_sdk.edge_service import _error_kind, _error_trace
+from featurehub_sdk.edge_service import _error_kind, _error_trace, _without_secrets
 from featurehub_sdk.feature_snapshot import features_sha, is_version
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, \
     FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
@@ -112,6 +112,7 @@ class RedisFeatureStore(FeatureStore):
     seconds unless given: it never writes, and only sends commands that read. If Redis can't be reached it logs that and
     carries on, trying again with each update and refresh. Its thread doesn't survive a fork: create the store in the process that uses it."""
 
+    @_without_secrets
     def __init__(self, client: Optional[redis.Redis] = None, url: Optional[str] = None, prefix: str = 'featurehub',
                  backoff: float = 0.5, retry_update_count: int = 10, refresh_interval: Optional[float] = None):
         if refresh_interval is not None and not 0 < refresh_interval < float('inf'):

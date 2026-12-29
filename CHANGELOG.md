@@ -163,7 +163,7 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.26.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.1
+        - aligned with featurehub-protocol.yaml 1.28.0, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.1
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
@@ -177,7 +177,14 @@
             - contexts carry on when a connection is replaced (another mode is chosen, or the config is closed and started
               again): the new one's first request has the user's current context, a change made while the config was closed
               included, and reading a feature starts it if it polls passively. A custom edge service can do the same by
-              overriding `EdgeService.carry_on()`
+              overriding `EdgeService.carry_on()`. If that request fails after a change, the repository is Stale rather than
+              Ready with the earlier context's features, and a change made as the connection is replaced never starts the
+              old one again
+            - the local variables of an error's stack trace, which error reporters send, no longer have the API key, a URL
+              or the extra headers: errors from creating a config, updater, edge service or Redis store start in one
+              frame of the SDK without them, and `repr()` of a `FeatureStoreTarget` leaves them out
+            - a poll that fetches a new context's features just as the context changes counts, rather than leaving the
+              repository Stale until the next one
             - a store's copy of a feature that FeatureHub has since renamed, or given another type, no longer undoes that
             - nothing logged, and no error, has a URL's query, user or password, an API key, a user's context or a
               feature's value in it, what urllib3 logs about the SDK's requests included. Of an error that a server answers

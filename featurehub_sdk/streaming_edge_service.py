@@ -11,7 +11,8 @@ import time
 
 from featurehub_sdk.client_context import InternalFeatureRepository
 from featurehub_sdk.edge_service import EdgeService, PROTOCOL_SDK_VERSION, _edge_url, _env_number, _env_seconds, \
-    _error_kind, _error_trace, _loggable_url, _no_retries, _pool_manager, _request, _request_headers
+    _error_kind, _error_trace, _loggable_url, _no_retries, _pool_manager, _request, _request_headers, \
+    _without_secrets
 from featurehub_sdk.featurehub_repository import _mark_current_stale, _notify_current
 from featurehub_sdk.version import sdk_version
 
@@ -350,6 +351,7 @@ class StreamingEdgeClient(EdgeService):
     # headers win over any of the same name.
     # only client evaluated keys can stream: this SDK doesn't send the context over streaming, so FeatureHub would
     # evaluate a server evaluated key without it and give wrong values. use PollingEdgeService for those
+    @_without_secrets
     def __init__(self, edge_url: str, api_keys: List[str],
                  repository: InternalFeatureRepository,
                  headers: Optional[Dict[str, str]] = None):
@@ -377,7 +379,7 @@ class StreamingEdgeClient(EdgeService):
     def _start(self):
         thread = self._streaming_thread
         # streaming stopped by a rejected key (4xx), a failure or a stale environment stays stopped
-        if thread.stopped or thread.failed:
+        if thread.stopped or thread.failed or self._replaced:
             return
         if thread.is_alive() and not thread.cancelled:
             return

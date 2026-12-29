@@ -161,6 +161,23 @@ def _notify_current(repository: Any, superseded: Callable[[], bool], status: str
     return not superseded()
 
 
+# changes the context a connection fetches for, with change(), and makes the repository Stale if that returns True. for
+# FeatureHub's own repository it is one step, so features for the new context can't come in between and then be taken for
+# the old one's (featurehub-protocol.yaml providers.context_change.requests.early_answer). returns what change() did.
+# change() is called holding the repository's lock
+def _change_context(repository: Any, change: Callable[[], bool]) -> bool:
+    if getattr(repository.not_ready, '__func__', None) is FeatureHubRepository.not_ready:
+        tell_listeners = repository._change_context_with(change)
+        if tell_listeners is None:
+            return False
+        tell_listeners()
+        return True
+    if not change():
+        return False
+    repository.not_ready()
+    return True
+
+
 # the same, for an environment that is stale
 def _mark_current_stale(repository: Any, superseded: Callable[[], bool]) -> None:
     if getattr(repository.mark_environment_stale, '__func__', None) is FeatureHubRepository.mark_environment_stale:
@@ -589,9 +606,15 @@ class FeatureHubRepository(InternalFeatureRepository):
     def not_ready(self):
         # the old features are still held and served while the new context's are fetched, so this is Stale (never
         # NotReady) until they arrive
+        self._change_context_with(lambda: True)()
+
+    # not_ready(), if change() returns True, in one step. returns what tells the listeners, or None if it didn't
+    def _change_context_with(self, change: Callable[[], bool]) -> Optional[Callable[[], None]]:
         with self._lock:
+            if not change():
+                return None
             listeners = self.__change_context()
-        self.__call_listeners(listeners, Readiness.Stale)
+        return lambda: self.__call_listeners(listeners, Readiness.Stale)
 
     # interceptors are consulted in the order they were registered. one registered with allow_lock_override=False is
     # skipped for a locked feature

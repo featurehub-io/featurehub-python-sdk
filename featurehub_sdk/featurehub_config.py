@@ -11,7 +11,8 @@ import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
     InternalFeatureRepository, Readiness
-from featurehub_sdk.edge_service import EdgeService, parse_duration, _error_trace, _UserContext
+from featurehub_sdk.edge_service import EdgeService, parse_duration, _error_trace, _UserContext, \
+    _without_secrets
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, environment_id_of
 from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
@@ -162,6 +163,7 @@ class FeatureHubConfig:
     # FEATUREHUB_CONNECT_TYPE and FEATUREHUB_CONNECT_INTERVAL), never streamed. with send_context it sends each context
     # as query parameters, and the server evaluates the features for it (only ever one user and context, as with a server
     # evaluated key); without it (the default) the features come with their strategies and are evaluated locally
+    @_without_secrets
     def __init__(self, edge_url: Optional[str] = None, api_keys: Optional[List[str]] = None,
                  repository: typing.Optional[InternalFeatureRepository] = None,
                  edge_provider: typing.Optional[Callable[[InternalFeatureRepository, List[str], str], EdgeService]] = None,
@@ -236,6 +238,7 @@ class FeatureHubConfig:
     # keep it up to date. api_key is the environment's client evaluated key, or FEATUREHUB_CLIENT_API_KEY: it only names
     # the environment. the other environment variables, FEATUREHUB_EDGE_URL included, are not used
     @classmethod
+    @_without_secrets
     def read_only(cls, store: FeatureStore, api_key: Optional[str] = None,
                   repository: Optional[InternalFeatureRepository] = None) -> FeatureHubConfig:
         if not isinstance(store, FeatureStore):
@@ -519,22 +522,32 @@ class FeatureHubConfig:
         edge, self._edge_service = self._edge_service, None
         if edge is not None and getattr(edge, 'was_started', True):
             self._was_started = True
+        if isinstance(edge, EdgeService):
+            edge._replaced = True
         return edge
 
     # checks to see if we already have an edge service, and if we don't, ask the provider to create
     # one for us. once the config is closed it is one that never connects, until init() is called again
     def get_or_create_edge_service(self) -> EdgeService:
+        tell_listeners = None
         with self._lock:
             if self._closed:
                 return _NoEdgeService()
             if self._edge_service is None:
-                self._edge_service = self._create_edge_service()
-            return self._edge_service
+                edge = self._create_edge_service()
+                if self._user_context.mark():  # it asks for the current context, and what is held is an earlier one's
+                    own = getattr(self._repository, '_change_context_with', None)
+                    tell_listeners = own(lambda: True) if own is not None else self._repository.not_ready
+                self._edge_service = edge
+            edge = self._edge_service
+        if tell_listeners is not None:
+            tell_listeners()
+        return edge
 
     # what contexts fetch with: None once the config is closed
     def _current_edge_service(self) -> Optional[EdgeService]:
-        with self._lock:
-            return None if self._closed else self.get_or_create_edge_service()
+        edge = self.get_or_create_edge_service()
+        return None if isinstance(edge, _NoEdgeService) else edge
 
     # this returns a function pointer that we call to get the actual edge service instance
     # it allows people to replace the way we create the edge service with a method of their own, e.g. with
@@ -568,6 +581,7 @@ class FeatureHubConfig:
     # - only FEATUREHUB_CONNECT_INTERVAL set: active polling at that interval
     # - neither: a client evaluated key streams. a server evaluated key has no default: this SDK doesn't send the
     #   context over streaming, so it must poll, chosen with use_polling_edge_service() or the variables above
+    @_without_secrets
     def _create_default_provider(self, repository: InternalFeatureRepository, api_keys: List[str],
                                  edge_url: str) -> EdgeService:
         if self._features_url:
@@ -607,6 +621,7 @@ class FeatureHubConfig:
         return self._polling_service(repository, [], self._features_url, interval, connect_type == 'passive')
 
     # polling FeatureHub, or your own server's snapshots with features_url
+    @_without_secrets
     def _polling_service(self, repository: InternalFeatureRepository, api_keys: List[str], edge_url: str,
                          interval: float, passive: bool) -> PollingEdgeService:
         request = SnapshotRequest(self._features_url, repository, self._headers, send_context=not self._client_eval) \

@@ -4,7 +4,7 @@
 # in featurehub_sdk.redis_store and featurehub_sdk.yaml_store, which need the `redis` and `yaml` extras.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Union
 
 # where a raw feature update came from. FeatureHub's is also the default for any notify without a source
@@ -56,9 +56,10 @@ def environment_id_of(api_key: Optional[str]) -> Optional[str]:
 class FeatureStoreTarget:
     """what a store is attached to: the repository, and how it gets its features"""
     repository: object  # a FeatureHubRepository
-    host: Optional[str] = None
-    api_key: Optional[str] = None
-    features_url: Optional[str] = None
+    # these are not in its repr(), which error reporters send
+    host: Optional[str] = field(default=None, repr=False)
+    api_key: Optional[str] = field(default=None, repr=False)
+    features_url: Optional[str] = field(default=None, repr=False)
     # the features are those of several API keys together, so they are not one environment's to share
     several_api_keys: bool = False
     # features come from a shared store alone, which must only read (feature-store.yaml read_only). host is None

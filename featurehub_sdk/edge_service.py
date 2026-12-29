@@ -1,3 +1,4 @@
+import functools
 import logging
 import math
 import os
@@ -45,6 +46,25 @@ def _error_kind(err: Optional[BaseException]) -> str:
 # the same, with where it was raised, for one that isn't expected
 def _error_trace(err: BaseException) -> str:
     return f"{_error_kind(err)}\n{''.join(traceback.format_tb(err.__traceback__))}"
+
+
+# for what is given an API key, a URL or headers. an error's frames keep their local variables, which error reporters send,
+# and what it was caused by has frames of its own, so an error raised from here has only this frame, without them
+# (featurehub-protocol.yaml featurehub_edge.request_url.in_logs)
+def _without_secrets(function):
+    @functools.wraps(function)
+    def call(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Exception as err:
+            error = err.with_traceback(None)
+        args = kwargs = None
+        error.__cause__ = error.__context__ = None
+        try:
+            raise error
+        finally:
+            del error  # its traceback has this frame
+    return call
 
 
 # a feature's key, if it could be one: a damaged answer can have a URL there
@@ -355,6 +375,10 @@ class _UserContext:
         # the x-featurehub header, or None until a context is built, and the same attributes as name -> values
         self.header: Optional[str] = None
         self.attributes: Optional[Dict[str, List[str]]] = None
+        # how many times the context has changed, and the last of those that the repository is known to be Stale for
+        # (or to have had the features of since)
+        self._number = 0
+        self._marked = 0
 
     # features evaluated for a context are for one user, ever: the first context built says who that is, and another
     # user's is refused (featurehub-protocol.yaml providers.context_change.single_context.one_user_enforced). returns
@@ -365,12 +389,22 @@ class _UserContext:
                 self._user = user
             return self._user == user
 
-    # returns whether it is another context than the last
-    def change(self, header: str, attributes: Dict[str, List[str]]) -> bool:
+    # returns the number of the context, which is a new one if it is another than the last
+    def change(self, header: str, attributes: Dict[str, List[str]]) -> int:
         with self._lock:
-            changed = header != (self.header or '') or attributes != (self.attributes or {})
+            if header != (self.header or '') or attributes != (self.attributes or {}):
+                self._number += 1
             self.header, self.attributes = header, attributes
-            return changed
+            return self._number
+
+    # returns whether the repository has yet to be made Stale for the context with this number (the current one if
+    # None), which the caller then does
+    def mark(self, number: Optional[int] = None) -> bool:
+        with self._lock:
+            number = self._number if number is None else number
+            unmarked = self._marked < number
+            self._marked = max(self._marked, number)
+            return unmarked
 
     # a config that sends the context to your own server may be for another user once it is closed and started again
     def new_connection(self) -> None:
@@ -384,6 +418,9 @@ class EdgeService:
     # whether context_change() makes the repository Stale itself, in step with its own change of context. a context does
     # it before calling the others
     _makes_repository_stale = False
+    # its config has closed it for good: it was replaced, or the config was closed. a context change that was about to
+    # use it must not start it again
+    _replaced = False
 
     # it replaces a connection that was closed, and is for the same user: called before anything is fetched, with the
     # context last built (as context_change() is given it), or None if there has been none. its first request should have

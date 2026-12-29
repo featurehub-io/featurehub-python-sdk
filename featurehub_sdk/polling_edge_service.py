@@ -5,8 +5,9 @@ import time
 from typing import Dict, List, Optional
 
 from featurehub_sdk import edge_service
-from featurehub_sdk.edge_service import EdgeService, _error_trace
-from featurehub_sdk.featurehub_repository import FeatureHubRepository, _mark_current_stale, _notify_current
+from featurehub_sdk.edge_service import EdgeService, _error_trace, _without_secrets
+from featurehub_sdk.featurehub_repository import FeatureHubRepository, _change_context, _mark_current_stale, \
+    _notify_current
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult, PollingRequest
 
 log = logging.getLogger('featurehub_sdk')
@@ -61,6 +62,7 @@ class PollingEdgeService(EdgeService):
     # active polling (the default) fetches every interval. passive polling doesn't use a timer: after the first fetch,
     # it fetches again only when features are read (refresh_if_stale) and the last fetch is older than the interval;
     # with an interval of 0 it never fetches again
+    @_without_secrets
     def __init__(self, edge_url: str, api_keys: List[str],
                  repository: FeatureHubRepository,
                  interval: int,
@@ -335,7 +337,7 @@ class PollingEdgeService(EdgeService):
     # must be called holding self._cond. an interval of 0 only asks once, so passive polling asks again when the config is
     # started again (starting), though never when features are read
     def _poll(self, starting: bool = False) -> Optional[int]:
-        if self._invalid_key:  # don't try again with a key the server rejected (404)
+        if self._invalid_key or self._replaced:  # don't try again with a key the server rejected (404)
             return None
         self._forget_dead_worker()
         self._cancel = False
@@ -380,17 +382,21 @@ class PollingEdgeService(EdgeService):
     async def context_change(self, header: str, attributes: Optional[Dict[str, List[str]]] = None):
         deadline = time.monotonic() + self.CONTEXT_CHANGE_LIMIT
         with self._cond:
-            changed = self._request.change_context(header, attributes)
-            if self._stopped:
+            if self._replaced:
                 return
             invalid_key = self._invalid_key
+            if self._stopped or invalid_key:  # nothing more comes
+                changed = self._request.change_context(header, attributes)
+            else:
+                changed = _change_context(self._repository, lambda: not self._replaced and
+                                          self._request.change_context(header, attributes))
+            if self._stopped:
+                return
             if not changed:
                 # another thread has just asked for it: its request is this one's too, even if it has failed
                 request = None if invalid_key else self._context_request
                 invalid_key = False
             elif not invalid_key:
-                # after the request has the new context, so that nothing for the old one is taken for the new one's
-                self._repository.not_ready()
                 request = self._fetch_context()
                 self._context_request = request
         if invalid_key:  # don't try again with a key the server rejected (the repository already knows it failed)
@@ -414,7 +420,7 @@ class PollingEdgeService(EdgeService):
     async def same_context(self):
         deadline = time.monotonic() + self.CONTEXT_CHANGE_LIMIT
         with self._cond:
-            if self._stopped or self._invalid_key or self._succeeded >= self._context_request:
+            if self._stopped or self._invalid_key or self._replaced or self._succeeded >= self._context_request:
                 return
             self._forget_dead_worker()
             in_flight = self._requested > self._completed and self._worker is not None and not self._cancel
