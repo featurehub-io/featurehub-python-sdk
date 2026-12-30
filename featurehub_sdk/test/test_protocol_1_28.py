@@ -1,4 +1,4 @@
-# featurehub-protocol.yaml 1.28.0 to 1.28.3: each test names the conformance check or rule it is for
+# featurehub-protocol.yaml 1.28.0 to 1.28.4: each test names the conformance check or rule it is for
 import asyncio
 import contextlib
 import io
@@ -161,6 +161,8 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
              # mistyped, so that the password is in the path
              'http://ling:1/tofu-pw@fiona.invalid', 'http:/ling:tofu-pw@fiona.invalid',
              'http:ling:tofu-pw@fiona.invalid', 'https:/ling:tofu-pw@fiona.invalid/chago?q=tofu-query',
+             'http://ling:1/tofu-pw?char-siu@fiona.invalid', 'http://ling:1/tofu-pw#char-siu@fiona.invalid',
+             'http://ling:1/tofu-pw%40fiona.invalid', 'http://ling:1?tofu-pw@fiona.invalid',
              # neither http nor https, so nothing of it is logged
              'ling://tofu-pw/chago', 'ling://tofu-pw@char-siu:8080/chago', '//tofu-pw/chago')
 

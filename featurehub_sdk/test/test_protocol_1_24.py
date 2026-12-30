@@ -157,6 +157,27 @@ class ReplacedConnectionTest(TestCase):  # replaced-connection
                 time.sleep(0.1)
                 self._check(config)
 
+    # an answer's features are used, and a listener told of them replaces the connection: that the environment is stale,
+    # which came with them and is still waiting to be handled, is dropped (1.28.4)
+    def test_replaced_by_a_listener_before_the_stale_environment_is_handled(self):
+        for mode in ('poll', 'stream'):  # a snapshot can't say that it is stale
+            with self.subTest(mode):
+                config, replaced = self._config((200 if mode == 'stream' else 236, [dict(NEW, value='old')]), mode), []
+                self.stale = True
+                self.released.set()
+
+                def replace(_):
+                    if not replaced:
+                        replaced.append(True)
+                        self._replace(config)
+                config.repository().register_raw_update_listener(replace)
+                stale = []
+                config.register_environment_stale_listener(lambda: stale.append(True))
+                asyncio.run(config.init())
+                time.sleep(0.1)
+                self._check(config)
+                self.assertEqual((len(replaced), stale), (1, []))
+
 
 class FirstWriteGivenUpTest(TestCase):  # store-first-write-given-up
     setUp, _attach, _notify = before.RedisTest.setUp, before.RedisTest._attach, before.RedisTest._notify
