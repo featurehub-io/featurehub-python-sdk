@@ -1,4 +1,4 @@
-# featurehub-protocol.yaml 1.28.0 to 1.28.2: each test names the conformance check or rule it is for
+# featurehub-protocol.yaml 1.28.0 to 1.28.3: each test names the conformance check or rule it is for
 import asyncio
 import contextlib
 import io
@@ -157,7 +157,12 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
              'ling:tofu-pw@fiona.invalid:8080/chago?q=tofu-query', '//ling:tofu-pw@fiona.invalid/chago',
              # a password and no host name, so that the password is read as the port
              'http://ling:tofu-pw/chago', 'https://ling:tofu-pw/chago?q=tofu-query', 'http://ling:tofu-pw',
-             'http://:tofu-pw/chago', 'ling:tofu-pw/chago')
+             'http://:tofu-pw/chago', 'ling:tofu-pw/chago', 'ling:tofu-pw',
+             # mistyped, so that the password is in the path
+             'http://ling:1/tofu-pw@fiona.invalid', 'http:/ling:tofu-pw@fiona.invalid',
+             'http:ling:tofu-pw@fiona.invalid', 'https:/ling:tofu-pw@fiona.invalid/chago?q=tofu-query',
+             # neither http nor https, so nothing of it is logged
+             'ling://tofu-pw/chago', 'ling://tofu-pw@char-siu:8080/chago', '//tofu-pw/chago')
 
     def setUp(self):
         before.LogsTest.setUp(self)
@@ -307,6 +312,25 @@ class AlreadyRunningTest(TestCase):  # already-running
                         context.feature('ling-orm')
                     time.sleep(0.1)
                     self.assertEqual(self.hub.contexts, expected + expected[-1:])
+
+    # with an interval of 0 nothing else asks again, so init() does, as the README says: once, with the current context
+    def test_an_interval_of_zero(self):
+        for passive in (True, False):
+            for key in (CLIENT_KEY, SERVER_KEY):
+                with self.subTest(passive=passive, client='*' in key):
+                    hub = before._Hub(self)
+                    config, expected = before._polling(self, hub, key, passive=passive), [None]
+                    if key == SERVER_KEY:
+                        _orm(config).build_sync()
+                        _orm(config, 'paid').build_sync()
+                        expected = [_header('free'), _header('paid')]
+                    asyncio.run(config.init(wait_for_ready=5))
+                    self.assertEqual(hub.contexts, expected)
+                    edge = config.get_or_create_edge_service()
+                    asyncio.run(config.init(wait_for_ready=5))
+                    time.sleep(0.1)
+                    self.assertEqual(hub.contexts, expected + expected[-1:])
+                    self.assertIs(config.get_or_create_edge_service(), edge)
 
     # the same user's plan changes, with the interval passed and flags being read while it does
     def test_a_changed_plan_makes_one_request(self):

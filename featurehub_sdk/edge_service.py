@@ -29,7 +29,9 @@ def _loggable_url(url: str) -> str:
         port = f":{parts.port}" if parts.port is not None else ''
     except ValueError:
         return '(an invalid URL)'
-    return f"{parts.scheme}://{host}{port}" if re.fullmatch(r'[A-Za-z0-9._:-]+', host) else '(an invalid URL)'
+    if parts.scheme not in ('http', 'https') or not re.fullmatch(r'[A-Za-z0-9._:-]+', host):
+        return '(an invalid URL)'
+    return f"{parts.scheme}://{host}{port}"
 
 
 # an error's kind, with those of what caused it: "MaxRetryError: NewConnectionError"

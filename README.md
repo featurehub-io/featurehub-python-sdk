@@ -269,7 +269,8 @@ config.use_polling_edge_service(30, passive=True)
 in this case it is configured for requesting an update every 30 seconds. The interval must be 0 (request once) or at
 least 5 seconds, otherwise a `ValueError` is raised. If the environment has a polling interval set in FeatureHub, it
 replaces yours while FeatureHub sends it (the smallest, with several API keys; never one below 5 seconds), and yours
-applies again once it doesn't. It never starts polling again if your interval is 0.
+applies again once it doesn't. It never starts polling again if your interval is 0, but calling `init()` again
+makes one more request, with the current context.
 
 You can change this while your application runs: call `use_polling_edge_service()` again, which closes the connection,
 then `await config.init()` to start the new one. Contexts you already have carry on with it. `await context.build()`
