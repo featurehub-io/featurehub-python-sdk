@@ -93,7 +93,8 @@ def _with_update(known: Optional[List[dict]], update: RawFeatureUpdate) -> Optio
     if isinstance(update, FeaturesReceived):
         held = {(f['id'], f['key']): f for f in known or []}
         features = [f for f in update.features if _is_feature(f)]
-        return [max(held.get((f['id'], f['key']), f), f, key=_version) for f in features]
+        # the set's comes first, so it is the one used if the versions are the same
+        return [max(f, held.get((f['id'], f['key']), f), key=_version) for f in features]
     if known is None:
         return None
     if isinstance(update, FeatureReceived):

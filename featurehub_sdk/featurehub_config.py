@@ -512,6 +512,8 @@ class FeatureHubConfig:
         # call to get the edge service method and then call that method with the parameters
         # we don't store this result as Server Evaluated clients need new
         edge = self.edge_service_provider()(self._repository, self._api_keys, self._edge_url)
+        if isinstance(edge, EdgeService):
+            edge._replaced = False  # a provider of your own may give the same one again
         carry_on = getattr(edge, 'carry_on', None)
         if carry_on is not None:
             carry_on(self._user_context.header, self._user_context.attributes, self._was_started)

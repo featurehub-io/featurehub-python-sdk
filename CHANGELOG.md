@@ -163,7 +163,7 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.28.4, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.1
+        - aligned with featurehub-protocol.yaml 1.28.5, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.2
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
@@ -174,6 +174,12 @@
               until it arrives single updates don't change what is held. A listener that changes the context is safe
             - once a connection is closed nothing it still brings is used, a rejection or a stale environment included, so
               it can't undo what the connection that replaced it has fetched
+            - a listener is no longer told that the connection failed, the environment is stale or the config isn't ready
+              once that has stopped being true, as when another listener has already made a new connection
+            - an `edge_provider` may return the same edge service each time: it fetches again after `close()` and `init()`
+            - a context changed after polling had stopped for good (a rejected key, or a stale environment) gets its own
+              features from the next connection, even if their versions are lower
+            - the Redis store keeps what FeatureHub sent last when a feature changes and its version doesn't
             - contexts carry on when a connection is replaced (another mode is chosen, or the config is closed and started
               again): the new one's first request has the user's current context, a change made while the config was closed
               included, and reading a feature starts it if it polls passively. A custom edge service can do the same by

@@ -612,7 +612,8 @@ class ServerEvalFeatureContext(ClientContext):
                     try:
                         await edge.context_change(new_header, attributes)
                     finally:
-                        if edge._replaced is not True:  # if it was, it may have done nothing
+                        # if it was replaced, or had stopped, it may have done nothing: the next connection's to do
+                        if edge._replaced is not True and edge._stopped_for_good is not True:
                             self._user_context.mark(number)
             finally:
                 _close_if_replaced(edge, self._get_edge)

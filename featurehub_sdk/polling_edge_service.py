@@ -319,8 +319,10 @@ class PollingEdgeService(EdgeService):
     def carry_on(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]], started: bool):
         with self._cond:
             self._carries_on = started
-            if header is not None:
-                self._request.change_context(header, attributes)
+            if header is not None and self._request.change_context(header, attributes):
+                # if it is one that is used again, what it has fetched was for an earlier context
+                self._context_request = self._requested + 1
+                self._last_fetch = None
 
     @property
     def was_started(self) -> bool:
@@ -441,6 +443,10 @@ class PollingEdgeService(EdgeService):
         with self._cond:
             return self._started and self._interval <= 0 and self._requested <= self._completed and \
                 self._context_request is not None and self._succeeded < self._context_request
+
+    @property
+    def _stopped_for_good(self) -> bool:
+        return self._stopped or self._invalid_key
 
     @property
     def cancelled(self):

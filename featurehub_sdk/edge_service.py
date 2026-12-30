@@ -423,6 +423,9 @@ class EdgeService:
     # its config has closed it for good: it was replaced, or the config was closed. a context change that was about to
     # use it must not start it again
     _replaced = False
+    # FeatureHub has rejected the key, or said that the environment is stale, so a change of context fetches nothing and
+    # the features held stay an earlier context's
+    _stopped_for_good = False
 
     # it replaces a connection that was closed, and is for the same user: called before anything is fetched, with the
     # context last built (as context_change() is given it), or None if there has been none. its first request should have
