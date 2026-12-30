@@ -1,0 +1,524 @@
+{
+  "description": "The exact URL of every request the SDKs make to FeatureHub Edge and to a snapshot server, for featurehub-protocol.yaml featurehub_edge.request_url and feature-snapshot-protocol.yaml client.request.url_construction. A cache keys on the URL, so each MUST be sent byte for byte as here. context is attribute name -> values already in their wire form. browser_stream is only for a browser, whose EventSource cannot send x-featurehub.",
+  "edge": [
+    {
+      "name": "no path",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a trailing slash",
+      "host": "https://edge.example.com/",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "several trailing slashes",
+      "host": "https://edge.example.com/base//",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/base/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a path",
+      "host": "https://edge.example.com/base",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/base/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a host given with /features",
+      "host": "https://edge.example.com/base/features",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/base/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a host given with /features/",
+      "host": "https://edge.example.com/base/features/",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/base/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/base/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "features is only part of the last segment",
+      "host": "https://edge.example.com/myfeatures",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/myfeatures/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/myfeatures/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/myfeatures/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/myfeatures/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a server named features",
+      "host": "http://features",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "http://features/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a server named features, with a trailing slash",
+      "host": "http://features/",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "http://features/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a server named features, given with /features",
+      "host": "http://features/features",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "http://features/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "http://features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a server named features, with a port",
+      "host": "http://features:8085/features/",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "http://features:8085/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "http://features:8085/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "http://features:8085/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "http://features:8085/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a query after a slash",
+      "host": "https://edge.example.com/edge/?tenant=omuco&z=1&a=2",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&z=1&a=2&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&z=1&a=2&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&z=1&a=2&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco&z=1&a=2"
+    },
+    {
+      "name": "a query with no slash before it",
+      "host": "https://edge.example.com/edge?tenant=omuco&z=1&a=2",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&z=1&a=2&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&z=1&a=2&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&z=1&a=2&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco&z=1&a=2"
+    },
+    {
+      "name": "a query with no path",
+      "host": "https://edge.example.com?tenant=omuco",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "a query after /features/",
+      "host": "https://edge.example.com/edge/features/?tenant=omuco",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "a query with nothing in it",
+      "host": "https://edge.example.com/edge/?",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "empty parts are dropped",
+      "host": "https://edge.example.com/edge?&tenant=omuco&&a=2&",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&a=2&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&a=2&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&a=2&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco&a=2"
+    },
+    {
+      "name": "escapes and repeats are kept byte for byte",
+      "host": "https://edge.example.com/edge/?t=%7e%7E%41%2d%e0+x%20&flag&empty=&t=2&eq=a=b",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?t=%7e%7E%41%2d%e0+x%20&flag&empty=&t=2&eq=a=b&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?t=%7e%7E%41%2d%e0+x%20&flag&empty=&t=2&eq=a=b&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?t=%7e%7E%41%2d%e0+x%20&flag&empty=&t=2&eq=a=b&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?t=%7e%7E%41%2d%e0+x%20&flag&empty=&t=2&eq=a=b"
+    },
+    {
+      "name": "the SDK's own names are dropped",
+      "host": "https://edge.example.com/edge/?apiKey=x&tenant=omuco&contextSha=9&sdk_version=1&xfeaturehub=y",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "the SDK's own names are dropped when escaped",
+      "host": "https://edge.example.com/edge/?api%4Bey=x&sdk%5fversion=1&tenant=omuco",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "names are compared by case",
+      "host": "https://edge.example.com/edge/?apikey=x&SDK_VERSION=1&tenant=omuco",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?apikey=x&SDK_VERSION=1&tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?apikey=x&SDK_VERSION=1&tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?apikey=x&SDK_VERSION=1&tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?apikey=x&SDK_VERSION=1&tenant=omuco"
+    },
+    {
+      "name": "a fragment is never sent",
+      "host": "https://edge.example.com/edge/?tenant=omuco#top",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "characters a query cannot have are encoded, and no others",
+      "host": "https://edge.example.com/edge/?q=it's \"ลิง\"<b>&r={a}|^`[1]\\&s=100%&t=%zz&u=%7e%41+%e0",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?q=it%27s%20%22%E0%B8%A5%E0%B8%B4%E0%B8%87%22%3Cb%3E&r=%7Ba%7D%7C%5E%60%5B1%5D%5C&s=100%25&t=%25zz&u=%7e%41+%e0&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?q=it%27s%20%22%E0%B8%A5%E0%B8%B4%E0%B8%87%22%3Cb%3E&r=%7Ba%7D%7C%5E%60%5B1%5D%5C&s=100%25&t=%25zz&u=%7e%41+%e0&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?q=it%27s%20%22%E0%B8%A5%E0%B8%B4%E0%B8%87%22%3Cb%3E&r=%7Ba%7D%7C%5E%60%5B1%5D%5C&s=100%25&t=%25zz&u=%7e%41+%e0&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?q=it%27s%20%22%E0%B8%A5%E0%B8%B4%E0%B8%87%22%3Cb%3E&r=%7Ba%7D%7C%5E%60%5B1%5D%5C&s=100%25&t=%25zz&u=%7e%41+%e0"
+    },
+    {
+      "name": "every character a query can have is sent as given",
+      "host": "https://edge.example.com/edge/?q=-._~!$()*+,;:@/?=az09",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?q=-._~!$()*+,;:@/?=az09&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?q=-._~!$()*+,;:@/?=az09&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?q=-._~!$()*+,;:@/?=az09&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?q=-._~!$()*+,;:@/?=az09"
+    },
+    {
+      "name": "tabs and line breaks are removed",
+      "host": "https://edge.example.com/edge/?tenant=om\tu\r\nco&api\nKey=x",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?tenant=omuco&contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "only one /features is removed",
+      "host": "https://edge.example.com/features/features",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "slashes around /features",
+      "host": "https://edge.example.com/edge//features//",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "several keys, in the order given",
+      "host": "https://edge.example.com/edge/?tenant=omuco",
+      "api_keys": [
+        "default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm",
+        "default/0b7a1d53-6b0b-4b9e-8a35-7d9a4f0f2c22/chago*tofu"
+      ],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&apiKey=default%2F0b7a1d53-6b0b-4b9e-8a35-7d9a4f0f2c22%2Fchago*tofu&contextSha=0&sdk_version=2"
+    },
+    {
+      "name": "a client-evaluated key ignores the context",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {
+        "userkey": ["fiona"]
+      },
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/kwong_pastry"
+    },
+    {
+      "name": "a server-evaluated key with no context",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Flingorm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm/kwong_pastry"
+    },
+    {
+      "name": "a server-evaluated key with only empty attributes",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm"],
+      "context": {
+        "shop": []
+      },
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Flingorm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=0&sdk_version=2",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm/kwong_pastry"
+    },
+    {
+      "name": "a context",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm"],
+      "context": {
+        "userkey": ["fred"],
+        "country": ["nz"]
+      },
+      "x_featurehub": "country=nz,userkey=fred",
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Flingorm&contextSha=bbaf44b81bc349603f38ece814e9b741fea50e58990db3bd24988ee69eec0603&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=bbaf44b81bc349603f38ece814e9b741fea50e58990db3bd24988ee69eec0603&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=bbaf44b81bc349603f38ece814e9b741fea50e58990db3bd24988ee69eec0603&sdk_version=2&xfeaturehub=country%3Dnz%2Cuserkey%3Dfred",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm/kwong_pastry"
+    },
+    {
+      "name": "a context, with a query on the host",
+      "host": "https://edge.example.com/edge/?tenant=omuco",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm"],
+      "context": {
+        "userkey": ["fred"],
+        "country": ["nz"]
+      },
+      "x_featurehub": "country=nz,userkey=fred",
+      "poll": "https://edge.example.com/edge/features?tenant=omuco&apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Flingorm&contextSha=bbaf44b81bc349603f38ece814e9b741fea50e58990db3bd24988ee69eec0603&sdk_version=2",
+      "stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?tenant=omuco&contextSha=bbaf44b81bc349603f38ece814e9b741fea50e58990db3bd24988ee69eec0603&sdk_version=2",
+      "browser_stream": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?tenant=omuco&contextSha=bbaf44b81bc349603f38ece814e9b741fea50e58990db3bd24988ee69eec0603&sdk_version=2&xfeaturehub=country%3Dnz%2Cuserkey%3Dfred",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/edge/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm/kwong_pastry?tenant=omuco"
+    },
+    {
+      "name": "a context that needs encoding",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm"],
+      "context": {
+        "userkey": ["Mary Jane+O'Neil ~*()!"],
+        "shop": ["a&b", "c d"],
+        "a,b=c": ["หลิงหลิง"]
+      },
+      "x_featurehub": "a%2Cb%3Dc=%E0%B8%AB%E0%B8%A5%E0%B8%B4%E0%B8%87%E0%B8%AB%E0%B8%A5%E0%B8%B4%E0%B8%87,shop=a%26b%2Cc%20d,userkey=Mary%20Jane%2BO'Neil%20~*()!",
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Flingorm&contextSha=35f9c26c43a01dac33dd864a0d4f368b03bf85ac6afdadc43d3435cfd1b9c736&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=35f9c26c43a01dac33dd864a0d4f368b03bf85ac6afdadc43d3435cfd1b9c736&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm?contextSha=35f9c26c43a01dac33dd864a0d4f368b03bf85ac6afdadc43d3435cfd1b9c736&sdk_version=2&xfeaturehub=a%252Cb%253Dc%3D%25E0%25B8%25AB%25E0%25B8%25A5%25E0%25B8%25B4%25E0%25B8%2587%25E0%25B8%25AB%25E0%25B8%25A5%25E0%25B8%25B4%25E0%25B8%2587%2Cshop%3Da%2526b%252Cc%2520d%2Cuserkey%3DMary%2520Jane%252BO%27Neil%2520~*()!",
+      "feature_key": "kwong_pastry",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/lingorm/kwong_pastry"
+    },
+    {
+      "name": "a feature key is one encoded segment",
+      "host": "https://edge.example.com",
+      "api_keys": ["default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm"],
+      "context": {},
+      "x_featurehub": null,
+      "poll": "https://edge.example.com/features?apiKey=default%2F3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11%2Fling*orm&contextSha=0&sdk_version=2",
+      "stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "browser_stream": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm?contextSha=0&sdk_version=2",
+      "feature_key": "always wonder/ling?#%&鄺",
+      "update": "https://edge.example.com/features/default/3f6b1c1e-0a51-4b6e-9c55-2f5f0a5d1b11/ling*orm/always%20wonder%2Fling%3F%23%25%26%E9%84%BA"
+    }
+  ],
+  "snapshot": [
+    {
+      "name": "no context: the URL as it is",
+      "url": "https://my.app/api/features?app=web&",
+      "context": {},
+      "request": "https://my.app/api/features?app=web&"
+    },
+    {
+      "name": "no context, with characters a query cannot have",
+      "url": "https://my.app/api/features?q=a b'{1}|100%&&u=%7e#top",
+      "context": {},
+      "request": "https://my.app/api/features?q=a%20b%27%7B1%7D%7C100%25&&u=%7e"
+    },
+    {
+      "name": "sorted by name, a list repeats the name",
+      "url": "https://my.app/api/features?app=web",
+      "context": {
+        "userkey": ["fred"],
+        "tags": ["b", "a"],
+        "country": ["nz"]
+      },
+      "request": "https://my.app/api/features?app=web&country=nz&tags=b&tags=a&userkey=fred"
+    },
+    {
+      "name": "the context replaces a parameter of the same name",
+      "url": "https://my.app/api/features?country=th&app=web&c%6Funtry=th",
+      "context": {
+        "country": ["nz"]
+      },
+      "request": "https://my.app/api/features?app=web&country=nz"
+    },
+    {
+      "name": "names and values are encoded",
+      "url": "https://my.app/api/features",
+      "context": {
+        "my key": ["a b+c&d", "~*()!'"],
+        "city": ["Zürich"]
+      },
+      "request": "https://my.app/api/features?city=Z%C3%BCrich&my%20key=a%20b%2Bc%26d&my%20key=~*()!%27"
+    },
+    {
+      "name": "the URL's own query is kept byte for byte, without empty parts",
+      "url": "https://my.app/api/features/?t=%7e%41+x%20&&flag",
+      "context": {
+        "userkey": ["fred"]
+      },
+      "request": "https://my.app/api/features/?t=%7e%41+x%20&flag&userkey=fred"
+    },
+    {
+      "name": "sorted by the encoded name",
+      "url": "https://my.app/api/features",
+      "context": {
+        "b": ["1"],
+        "Z": ["2"],
+        "é": ["3"],
+        "a!": ["4"],
+        "a": ["5"]
+      },
+      "request": "https://my.app/api/features?%C3%A9=3&Z=2&a=5&a!=4&b=1"
+    },
+    {
+      "name": "an attribute with no values is left out",
+      "url": "https://my.app/api/features",
+      "context": {
+        "userkey": ["fred"],
+        "shop": []
+      },
+      "request": "https://my.app/api/features?userkey=fred"
+    },
+    {
+      "name": "characters a query cannot have are encoded, and no others",
+      "url": "https://my.app/api/features?q=it's \"ลิง\"&r={a}|100%&u=%7e%41",
+      "context": {
+        "userkey": ["O'Neil"]
+      },
+      "request": "https://my.app/api/features?q=it%27s%20%22%E0%B8%A5%E0%B8%B4%E0%B8%87%22&r=%7Ba%7D%7C100%25&u=%7e%41&userkey=O%27Neil"
+    },
+    {
+      "name": "a fragment is never sent",
+      "url": "https://my.app/api/features?app=web#top",
+      "context": {
+        "userkey": ["fred"]
+      },
+      "request": "https://my.app/api/features?app=web&userkey=fred"
+    }
+  ]
+}

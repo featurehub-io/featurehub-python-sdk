@@ -7,6 +7,7 @@ See also https://www.python-boilerplate.com/flask
 import os
 import asyncio
 import logging.config
+import threading
 from typing import List
 
 from flask import Flask, jsonify, abort, request, Response
@@ -15,6 +16,14 @@ from flask_cors import CORS
 from featurehub_sdk.client_context import ClientContext
 from featurehub_sdk.version import sdk_version
 from featurehub_sdk.featurehub_config import FeatureHubConfig
+from featurehub_sdk.redis_store import RedisFeatureStore
+from featurehub_sdk.snapshot_server import FeatureSnapshotServer
+
+# GET /features re-serves this server's features to its own clients (feature snapshots). A request with no query
+# parameters is evaluated as for an empty context unless this is True, when it gets the features with their strategies
+# (for clients that evaluate locally, such as FeatureHubConfig(features_url=...) without send_context). Serving
+# strategies exposes every one of them and their values: only do it for clients you trust
+SERVE_STRATEGIES_WITHOUT_CONTEXT = False
 
 app = None
 
@@ -35,6 +44,37 @@ class Todo:
                 'title': self.title,
                 'resolved': self.resolved}
 
+# this server's FeatureHub configuration, from the environment:
+# - FEATUREHUB_CLIENT_API_KEY, or else FEATUREHUB_SERVER_API_KEY, which has to poll (FEATUREHUB_CONNECT_INTERVAL). the
+#   server key is only for the e2e tests: its config must only ever have one user, so each user is given their own, and a
+#   real server needs a client evaluated key
+# - FEATUREHUB_REDIS_URL shares the features with other processes through Redis. with FEATUREHUB_READ_ONLY=true they come
+#   from Redis alone, and another process has to keep it up to date
+def featurehub_config() -> FeatureHubConfig:
+    edge_url = os.environ.get("FEATUREHUB_EDGE_URL") or "http://localhost:8085"
+    api_key = os.environ.get("FEATUREHUB_CLIENT_API_KEY") or os.environ.get("FEATUREHUB_SERVER_API_KEY") or \
+        "default/845717ab-357e-4ce6-953c-2cb139974f2d/Zmv6OWy9K76IqnfeglTwSJoHbAAqhf*rjXljuNvAtoPVM4tpPIn"
+    redis_url = os.environ.get("FEATUREHUB_REDIS_URL")
+
+    if os.environ.get("FEATUREHUB_READ_ONLY", "").strip().lower() == "true":
+        if not redis_url:
+            raise ValueError("FEATUREHUB_READ_ONLY needs FEATUREHUB_REDIS_URL, as the features come from Redis alone")
+        print("reading features from redis, with no connection to featurehub")
+        return FeatureHubConfig.read_only(RedisFeatureStore(url=redis_url), api_key)
+
+    fh_config = FeatureHubConfig(edge_url, [api_key])
+    if redis_url:
+        print("sharing features through redis")
+        fh_config.add_store(RedisFeatureStore(url=redis_url))
+
+    # streams by default; the SDK polls instead if FEATUREHUB_CONNECT_INTERVAL is set (a number and a unit, such as
+    # 30s: 0 to poll once, otherwise at least 5s), passively with FEATUREHUB_CONNECT_TYPE=passive. to
+    # choose polling in code, call fh_config.use_polling_edge_service(interval)
+    if os.environ.get("FEATUREHUB_CONNECT_INTERVAL"):
+        print(f"polling featurehub, interval {os.environ.get('FEATUREHUB_CONNECT_INTERVAL')}"
+              f"{' (passive)' if os.environ.get('FEATUREHUB_CONNECT_TYPE', '').strip().lower() == 'passive' else ''}")
+    return fh_config
+
 def create_app(config=None):
     logging.config.fileConfig('logging.conf')
 
@@ -49,36 +89,57 @@ def create_app(config=None):
     CORS(app)
 
     print(f"Using featurehub version {sdk_version}")
-    # Create FeatureHub configuration
-    edge_url = os.environ.get("FEATUREHUB_EDGE_URL", "http://localhost:8085") # cnf.edge_url
-    client_eval_key = os.environ.get("FEATUREHUB_CLIENT_API_KEY", "default/845717ab-357e-4ce6-953c-2cb139974f2d/Zmv6OWy9K76IqnfeglTwSJoHbAAqhf*rjXljuNvAtoPVM4tpPIn")  # cnf.client_eval_key
-
-    fh_config = FeatureHubConfig(edge_url, [client_eval_key])
-    # to use polling
-    fh_config.use_polling_edge_service()
-    # it takes a parameter uses the environment variable FEATUREHUB_POLL_INTERVAL if set
+    fh_config = featurehub_config()
 
     print("starting featurehub")
     asyncio.run(fh_config.init())
+
+    # a server evaluated key's config is for one user, ever, so each user has a config of their own, with its own
+    # polling. it is only for the e2e tests: a server with many users needs a client evaluated key, whose one config is
+    # for all of them
+    user_configs = {}
+    user_configs_lock = threading.Lock()
+
+    async def context_for(user: str) -> ClientContext:
+        if fh_config.client_evaluated():
+            return await fh_config.new_context().user_key(user).build()
+
+        with user_configs_lock:
+            user_config = user_configs.get(user)
+            if user_config is None:
+                user_config = user_configs[user] = featurehub_config()
+        ctx = await user_config.new_context().user_key(user).build()
+        await user_config.init()  # after the context, so that the first request is for this user
+        # build() returns after 10 seconds, or if the request fails
+        if not user_config.repository().is_ready():
+            abort(503)
+        return ctx
 
     # Definition of the routes. Put them into their own file. See also
     # Flask Blueprints: http://flask.pocoo.org/docs/latest/blueprints
 
     @app.route("/async-name/<name>")
     async def async_name_arg(name):
-        ctx = await fh_config.new_context().user_key(name).build()
-        if ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag:
-            return "HELLO WORLD"
-        else:
-            return "hello world"
+        ctx = await context_for(name)
+        uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+        return "HELLO WORLD" if uppercase else "hello world"
 
     @app.route("/name/<name>")
     def name_arg(name):
-        if fh_config.new_context().user_key(name).build_sync().feature('FEATURE_TITLE_TO_UPPERCASE').get_flag:
-            return "HELLO WORLD"
-        else:
-            return "hello world"
+        ctx = asyncio.run(context_for(name))
+        uppercase = ctx.feature('FEATURE_TITLE_TO_UPPERCASE').get_flag
+        return "HELLO WORLD" if uppercase else "hello world"
 
+
+    # not with a server evaluated key: every client would get the values for this server's own context
+    if fh_config.client_evaluated():
+        snapshots = FeatureSnapshotServer(fh_config,
+                                          include_strategies_without_context=SERVE_STRATEGIES_WITHOUT_CONTEXT)
+
+        @app.route("/features")
+        def features():
+            answer = snapshots.handle(request.query_string, request.headers.get("If-None-Match"))
+            return Response(answer.body, status=answer.status, headers=answer.headers)
 
     @app.route("/foo/<someId>")
     def foo_url_arg(someId):
@@ -137,6 +198,10 @@ def create_app(config=None):
 
         return todo_list(user), 201
 
+    @app.route("/health/liveness", methods = ["GET"])
+    def get_liveness():
+        return "OK"
+
     @app.route("/health/readiness", methods = ["GET"])
     def get_health_check():
         if fh_config.repository().is_ready():
@@ -165,10 +230,10 @@ def create_app(config=None):
         return new_title
 
     def todo_list(user: str) -> Response:
-        ctx = fh_config.new_context().user_key(user).build_sync()
         todos = user_todos(user)
         new_todos = []
 
+        ctx = asyncio.run(context_for(user))
         for todo in todos:
             new_todos.append(Todo(todo.todo_id, process_title(ctx, todo.title), todo.resolved).to_dict())
 

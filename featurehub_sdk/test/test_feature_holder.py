@@ -110,14 +110,32 @@ class FeatureStateHolderTest(TestCase):
 
         self._repo.find_interceptor.assert_called()
 
-    def test_interceptor_not_called_if_locked(self):
+    def test_interceptors_are_told_the_feature_is_locked(self):
         key = 'L'
         f = self.feature('BOOLEAN', False)
         fh = FeatureStateHolder(key, self._repo, f)
         f['l'] = True
         self.assertTrue(fh.locked)
         self.assertFalse(fh.get_flag)
-        self._repo.find_interceptor.assert_not_called()
+        self._repo.find_interceptor.assert_called_with('L', True)
+
+    def test_interceptors_never_create_a_feature_or_change_its_type(self):
+        self._repo.find_interceptor.return_value = InterceptorValue('keep silent')
+        missing = FeatureStateHolder('chago', self._repo, None)
+        self.assertIsNone(missing.get_string)
+        self.assertIsNone(missing.get_value)
+        fh = FeatureStateHolder('L', self._repo, self.feature('BOOLEAN', False))
+        self.assertIsNone(fh.get_string)
+        self._repo.find_interceptor.return_value = InterceptorValue('true')
+        self.assertTrue(fh.get_flag)
+
+    def test_a_feature_without_l_exists_and_is_unlocked(self):
+        f = self.feature('STRING', 'kwong pastry')
+        del f['l']
+        fh = FeatureStateHolder('kwong', self._repo, f)
+        self.assertTrue(fh.exists)
+        self.assertFalse(fh.locked)
+        self.assertEqual(fh.get_string, 'kwong pastry')
 
     def test_ensure_interceptor_value_used(self):
         key = 'L'
