@@ -269,7 +269,7 @@ class FeatureHubRepository(InternalFeatureRepository):
                 self._context_number += 1
             receiver = ContextReceiver(self, self._context_number)
             listeners = self.__change_context() if changed else []
-        self.__call_listeners(listeners, Readiness.Stale)
+        self.__tell_readiness(listeners, Readiness.Stale)
         return receiver
 
     # for a store that is the only source (a read-only config): its full set replaces what is held, whatever the
@@ -303,11 +303,9 @@ class FeatureHubRepository(InternalFeatureRepository):
         try:
             # listeners are called once the change is complete, outside the lock, so they see a consistent repository.
             # readiness first: a listener told the connection failed can rely on readiness already being Stale or Failed
-            for listener in readiness_listeners:
-                if self._readiness == after:  # a listener may have changed it, and all have then been told of that
-                    self.__call_listener(listener, after)
+            self.__tell_readiness(readiness_listeners, after)
             for listeners in events:
-                self.__call_listeners(listeners)
+                self.__tell_event(listeners, lambda: self._connection_failed)
             self.__tell_changes(changes, status != 'features' or had_features)
             if raw is not None:
                 self.__call_listeners(self._raw_update_listeners, raw)
@@ -427,8 +425,8 @@ class FeatureHubRepository(InternalFeatureRepository):
             self._environment_stale = True
             readiness_listeners = self.__make_stale()
             listeners = list(self._environment_stale_listeners)
-        self.__call_listeners(readiness_listeners, Readiness.Stale)
-        self.__call_listeners(listeners)
+        self.__tell_readiness(readiness_listeners, Readiness.Stale)
+        self.__tell_event(listeners, lambda: self._environment_stale)
         return True
 
     # must be called holding self._lock. what is held is now the previous context's. returns the listeners to tell
@@ -454,7 +452,7 @@ class FeatureHubRepository(InternalFeatureRepository):
             if changed:
                 self._readiness = Readiness.NotReady
             listeners = list(self._readiness_listeners) if changed else []
-        return lambda: self.__call_listeners(listeners, Readiness.NotReady)
+        return lambda: self.__tell_readiness(listeners, Readiness.NotReady)
 
     # listener is called with the new readiness whenever it changes, and each time a full set of features leaves it
     # Ready. it is called at once with the current readiness. returns a function that removes the listener
@@ -514,6 +512,19 @@ class FeatureHubRepository(InternalFeatureRepository):
                     listeners.remove(listener)
 
         return remove
+
+    # a listener may have changed it, or made a new connection, before the next one is told: that one is only told what
+    # is still true (featurehub-protocol.yaml transport.replaced_connection.nothing_from_the_old_one). all have been
+    # told of a readiness that has changed since
+    def __tell_readiness(self, listeners: List[ReadinessListener], readiness: Readiness):
+        for listener in listeners:
+            if self._readiness == readiness:
+                self.__call_listener(listener, readiness)
+
+    def __tell_event(self, listeners: List[EventListener], still_true: Callable[[], bool]):
+        for listener in listeners:
+            if still_true():
+                self.__call_listener(listener)
 
     def __call_listeners(self, listeners: list, *args):
         with self._lock:
@@ -614,7 +625,7 @@ class FeatureHubRepository(InternalFeatureRepository):
             if not change():
                 return None
             listeners = self.__change_context()
-        return lambda: self.__call_listeners(listeners, Readiness.Stale)
+        return lambda: self.__tell_readiness(listeners, Readiness.Stale)
 
     # interceptors are consulted in the order they were registered. one registered with allow_lock_override=False is
     # skipped for a locked feature
