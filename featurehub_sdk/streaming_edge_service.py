@@ -95,6 +95,8 @@ class _StreamingThread(threading.Thread):
         self._repository = repository
         self._headers = dict(headers) if headers else {}
         self._cancel = False
+        # the edge service it is for, which may have been replaced before it is closed
+        self._edge: Optional[EdgeService] = None
         self._stopped = False
         self._failed = False
         self._wakeup = threading.Event()
@@ -268,7 +270,7 @@ class _StreamingThread(threading.Thread):
 
     # nothing it still brings is used once it is closed, as another connection may have replaced it
     def _is_closed(self) -> bool:
-        return self._cancel
+        return self._cancel or (self._edge is not None and self._edge._replaced)
 
     # a 200 with no Content-Type is the stream; only one with another type (an HTML page from a gateway, say) is not
     @staticmethod
@@ -366,6 +368,7 @@ class StreamingEdgeClient(EdgeService):
         self._repository = repository
         self._headers = headers
         self._streaming_thread = _StreamingThread(edge_url, api_keys, repository, headers)
+        self._streaming_thread._edge = self
         # several threads may start it at once, and only one of them may open a stream
         self._lock = threading.Lock()
 
@@ -374,6 +377,16 @@ class StreamingEdgeClient(EdgeService):
     async def poll(self):
         with self._lock:
             self._start()
+
+    def _start_afresh(self):
+        with self._lock:
+            last = self._streaming_thread
+            if last.ident is not None:
+                last.cancel()  # its close() may be yet to come
+                self._streaming_thread = _StreamingThread(self._edge_url, self._api_keys, self._repository,
+                                                          self._headers)
+                self._streaming_thread._edge = self
+            self._replaced = False
 
     # must be called holding self._lock
     def _start(self):
@@ -388,6 +401,7 @@ class StreamingEdgeClient(EdgeService):
         if thread.ident is not None:
             thread = self._streaming_thread = _StreamingThread(self._edge_url, self._api_keys, self._repository,
                                                                self._headers)
+            thread._edge = self
         thread.start()
 
     def close(self):
@@ -395,6 +409,10 @@ class StreamingEdgeClient(EdgeService):
             thread = self._streaming_thread
         if thread.is_alive():
             thread.close()
+
+    @property
+    def _stopped_for_good(self) -> bool:
+        return self._streaming_thread.stopped or self._streaming_thread.failed
 
     @property
     def was_started(self) -> bool:

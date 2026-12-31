@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional
 
-from featurehub_sdk.edge_service import _edge_url, _encode_component, _error_kind, _loggable_key, _pool_manager, \
-    _request_headers, _request_within, _without_secrets
+from featurehub_sdk.edge_service import _check_host_name, _edge_url, _encode_component, _error_kind, _loggable_key, \
+    _pool_manager, _request_headers, _request_within, _without_secrets
 
 log = logging.getLogger('featurehub_sdk')
 
@@ -77,6 +77,7 @@ class FeatureUpdater:
                  timeout: Optional[float] = None):
         if not edge_url or not api_key:
             raise ValueError("a feature updater needs the FeatureHub Edge URL and an API key")
+        _check_host_name(edge_url)
         self._edge_url = edge_url
         self._api_key = api_key
         self._headers = dict(headers) if headers else {}

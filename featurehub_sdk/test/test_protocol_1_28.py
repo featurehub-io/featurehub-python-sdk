@@ -1,4 +1,4 @@
-# featurehub-protocol.yaml 1.28.0 to 1.28.4: each test names the conformance check or rule it is for
+# featurehub-protocol.yaml 1.28.0 to 1.28.6: each test names the conformance check or rule it is for
 import asyncio
 import contextlib
 import io
@@ -163,6 +163,9 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
              'http:ling:tofu-pw@fiona.invalid', 'https:/ling:tofu-pw@fiona.invalid/chago?q=tofu-query',
              'http://ling:1/tofu-pw?char-siu@fiona.invalid', 'http://ling:1/tofu-pw#char-siu@fiona.invalid',
              'http://ling:1/tofu-pw%40fiona.invalid', 'http://ling:1?tofu-pw@fiona.invalid',
+             # an escape in the host name
+             'http://tofu-pw%40fiona.invalid/', 'http://tofu-pw%2Fx/', 'http://tofu-pw%C3%A9/',
+             'tofu-pw%40fiona.invalid/', 'tofu-pw%2Fx/', 'tofu-pw%C3%A9/',
              # neither http nor https, so nothing of it is logged
              'ling://tofu-pw/chago', 'ling://tofu-pw@char-siu:8080/chago', '//tofu-pw/chago')
 
@@ -203,7 +206,8 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
                             text.truncate(0)
                             text.seek(0)
                         lines = [*logged.splitlines(), *written.splitlines(), *(_recorded(err) if err else [])]
-                        self.assertEqual([line[:200] for line in lines if any(s in line for s in self.SECRETS)], [])
+                        found = [line[:200] for line in lines if any(s in line.lower() for s in self.SECRETS)]
+                        self.assertEqual(found, [])
 
 
 # Python's own init() is what a provider's initialisation would be: there is no OpenFeature provider yet
@@ -359,3 +363,65 @@ class AlreadyRunningTest(TestCase):  # already-running
                 self.assertEqual(context.feature('ling-orm').get_string, _header('paid'))
                 time.sleep(0.1)
                 self.assertEqual(self.hub.contexts, [_header('free'), _header('paid')])
+
+
+# replaced-connection: one listener has made a new connection before the next is told of what the old one brought, which
+# is then only told what is still true
+class ToldLateTest(TestCase):
+    def setUp(self):
+        shorter = patch('featurehub_sdk.edge_service.MIN_POLLING_INTERVAL', 0.01)
+        shorter.start()
+        self.addCleanup(shorter.stop)
+
+    def _restarted(self, status, register, restart_when):
+        answers = [200, status]
+        hub = before._Hub(self, lambda handler: (answers.pop(0) if answers else 200, [{'id': 'e', 'features': [_f()]}]))
+        config, restarted, told = before._polling(self, hub, CLIENT_KEY, interval=0.05), [], []
+        repository = config.repository()
+
+        def restart(*args):
+            if restart_when(*args) and not restarted:
+                restarted.append(True)
+                config.close()
+                asyncio.run(config.init(wait_for_ready=5))
+                self.restarted.set()
+        self.restarted = threading.Event()
+        getattr(repository, register)(restart)
+        repository.register_readiness_listener(lambda readiness: told.append((readiness, repository.readiness)))
+        repository.register_connection_failed_listener(lambda: told.append(('failed', repository.connection_failed)))
+        repository.register_environment_stale_listener(lambda: told.append(('stale', repository.environment_stale)))
+        asyncio.run(config.init(wait_for_ready=5))
+        self.assertTrue(self.restarted.wait(2))
+        time.sleep(0.1)
+        self.assertEqual((repository.readiness, repository.connection_failed, repository.environment_stale),
+                         (Readiness.Ready, False, False))
+        return told
+
+    def test_after_a_restart(self):
+        for status, event in ((403, 'connection_failed'), (236, 'environment_stale')):
+            for register, when in (('register_readiness_listener', lambda readiness: readiness == Readiness.Stale),
+                                   (f'register_{event}_listener', lambda: True)):
+                with self.subTest(status, register=register):
+                    told = self._restarted(status, register, when)
+                    self.assertEqual([t for t in told if t[1] is not True and t[0] != t[1]], [])
+                    self.assertEqual(told[-1], (Readiness.Ready, Readiness.Ready))
+
+    def test_after_the_new_plans_features_have_come(self):
+        for change in ('not_ready', 'receiver_for_context'):
+            with self.subTest(change):
+                repository, told = FeatureHubRepository(), []
+                repository.notify('features', [_f('free')])
+                repository.register_readiness_listener(
+                    lambda readiness: readiness == Readiness.Stale and repository.notify('features', [_f('paid')]))
+                repository.register_readiness_listener(told.append)
+                getattr(repository, change)(*([_header('paid')] if change == 'receiver_for_context' else []))
+                self.assertEqual(told, [Readiness.Ready, Readiness.Ready])
+
+    def test_after_a_new_connection_is_ready(self):
+        repository, told = FeatureHubRepository(), []
+        repository.notify('failed', None)
+        repository.register_readiness_listener(
+            lambda readiness: repository.notify('features', [_f()]) if readiness == Readiness.NotReady else None)
+        repository.register_readiness_listener(told.append)
+        repository.new_connection()[0]()
+        self.assertEqual(told, [Readiness.Failed, Readiness.Ready])

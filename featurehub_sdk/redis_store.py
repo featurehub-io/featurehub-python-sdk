@@ -93,11 +93,16 @@ def _with_update(known: Optional[List[dict]], update: RawFeatureUpdate) -> Optio
     if isinstance(update, FeaturesReceived):
         held = {(f['id'], f['key']): f for f in known or []}
         features = [f for f in update.features if _is_feature(f)]
-        return [max(held.get((f['id'], f['key']), f), f, key=_version) for f in features]
+        # the set's comes first, so it is the one used if the versions are the same
+        return [max(f, held.get((f['id'], f['key']), f), key=_version) for f in features]
     if known is None:
         return None
     if isinstance(update, FeatureReceived):
-        return _merge([update.feature], known) if _is_feature(update.feature) else known
+        if not _is_feature(update.feature):
+            return known
+        # as in a full set, what FeatureHub sent last is used if the versions are the same
+        feature = update.feature
+        return _merge([feature], [f for f in known if f['id'] != feature['id'] or _version(f) > _version(feature)])
     return [f for f in known if not _is_same(f, update.feature)]
 
 
@@ -145,6 +150,9 @@ class RedisFeatureStore(FeatureStore):
         # the features this store last read from Redis or wrote there: what a full set's missing features are judged
         # against (feature-store.yaml redis_store.last_features). None before there are any
         self._last_features: Optional[List[dict]] = None
+        # whether this process has ever read features from Redis, even if the write that read them then failed
+        # (feature-store.yaml redis_store.attach.on_error.never_filled)
+        self._found = False
         # the stored features the write in progress has found and would remove, which may be newer than any seen before
         self._removing: List[dict] = []
 
@@ -407,6 +415,7 @@ class RedisFeatureStore(FeatureStore):
             # entries with nothing valid among them are damage, not an empty set (feature-store.yaml repository_rules
             # store-set-with-nothing-valid)
             if valid or not features:
+                self._found = True
                 return valid
         log.error("ignoring unreadable features in redis key %s", self._features_key)
         return None
@@ -422,7 +431,8 @@ class RedisFeatureStore(FeatureStore):
         return None if not sha or features is None else (sha, features)
 
     # loads the features another process wrote, if any. it only reads: what Redis has lost is written by FeatureHub's
-    # next update, as a process that has been disconnected may hold features that have since been deleted
+    # next update, as a process that has been disconnected may hold features that have since been deleted. only a set that
+    # Redis has never had, as far as this process knows, is written
     def refresh(self):
         if self._read_only:
             self._refresh_read_only()
@@ -442,8 +452,10 @@ class RedisFeatureStore(FeatureStore):
                     if not self._known_from_featurehub:
                         self._caught_up = True
                     behind = self._known_from_featurehub and not self._waiting
-                if self._last_features is None and stored is not None:
-                    self._last_features = stored[1]
+                # a first read that found nothing is one too: what is there by the next try is another process's, and
+                # isn't removed
+                if self._last_features is None and (stored is not None or not self._caught_up):
+                    self._last_features = stored[1] if stored is not None else []
                 # attaching couldn't read Redis, or write, and FeatureHub's full set has come. until that is written
                 # nothing is loaded (feature-store.yaml redis_store.attach.on_error.first_write_given_up)
                 if behind:
@@ -451,6 +463,7 @@ class RedisFeatureStore(FeatureStore):
                         self.refresh()
                     return
             if stored is None:
+                self._write_never_filled()
                 return
             sha, features = stored
             if self._caught_up:
@@ -465,6 +478,17 @@ class RedisFeatureStore(FeatureStore):
                 # with no full set yet, a starting process is waiting for these
                 with self._updates:
                     self._refresh_soon = self._known is None
+
+    # Redis was empty when it was first read, and writing the full set FeatureHub has sent since was given up: tries again,
+    # with what is known by now. never once this process has seen features there, which may have been deleted since
+    # (feature-store.yaml redis_store.attach.on_error.never_filled)
+    def _write_never_filled(self):
+        with self._updates:
+            if self._found or self._last_features is not None or not self._known_from_featurehub or self._waiting:
+                return
+            features = list(self._known)
+        if self._write(features) and self._last_sha is None:  # another process stored its own first
+            self.refresh()
 
     # feature-store.yaml read_only.refresh. Redis failing, or having lost its features, leaves those held as they are
     def _refresh_read_only(self):

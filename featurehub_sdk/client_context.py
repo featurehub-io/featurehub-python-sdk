@@ -596,7 +596,8 @@ class ServerEvalFeatureContext(ClientContext):
                 if self._user_context.mark(number):  # but they are not for these attributes
                     self._repository.not_ready()
                 return self
-            if edge is replaced:
+            this = (edge, getattr(edge, '_times_reused', 0))  # the same one may have been given again
+            if this == replaced:
                 return self
             try:
                 # compared with the context the edge service has, not one this object last sent: another context may
@@ -611,12 +612,18 @@ class ServerEvalFeatureContext(ClientContext):
                         self._repository.not_ready()
                     try:
                         await edge.context_change(new_header, attributes)
+                    except BaseException:
+                        # one of your own has no features for it, so it is told again when a context is next built
+                        if edge._makes_repository_stale is not True and edge.context_header == new_header:
+                            edge.context_header = None
+                        raise
                     finally:
-                        if edge._replaced is not True:  # if it was, it may have done nothing
+                        # if it was replaced, or had stopped, it may have done nothing: the next connection's to do
+                        if edge._replaced is not True and edge._stopped_for_good is not True:
                             self._user_context.mark(number)
             finally:
                 _close_if_replaced(edge, self._get_edge)
-            replaced = edge  # if it has been, the features are the new connection's to bring
+            replaced = this  # if it has been, the features are the new connection's to bring
 
     def build_sync(self) -> ClientContext:
         asyncio.run(self.build())
