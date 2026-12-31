@@ -539,6 +539,7 @@ class FeatureHubConfig:
     def _take_edge_service(self) -> Optional[EdgeService]:
         edge, self._edge_service = self._edge_service, None
         self._replacements += 1
+        self._made.notify_all()  # nobody waits any longer for one that is still being made
         if edge is not None and getattr(edge, 'was_started', True):
             self._was_started = True
         if isinstance(edge, EdgeService):
@@ -574,10 +575,10 @@ class FeatureHubConfig:
         error: Optional[BaseException] = None
         tell_listeners = []
         try:
-            with self._repository.making(lambda: self._replacements != number) \
-                    if isinstance(self._repository, FeatureHubRepository) else nullcontext():
+            with self._reporting(number):
                 edge = self._edge_service_provider(self._repository, self._api_keys, self._edge_url)
-            context = self._carry_on(edge, number)
+            with self._reporting(number, edge):
+                context = self._carry_on(edge, number)
         except BaseException as err:
             error = err
         while True:
@@ -600,13 +601,16 @@ class FeatureHubConfig:
                     self._made.notify_all()
                     break
             try:
-                context = self._carry_on(edge, number)  # it was changed meanwhile
+                with self._reporting(number, edge):
+                    context = self._carry_on(edge, number)  # it was changed meanwhile
             except BaseException as err:
                 error = err
         for tell in tell_listeners:
             tell()
         if error is not None and not (superseded and isinstance(error, Exception)):
             try:
+                if superseded:
+                    self._close_older(edge, self._edge_service)
                 raise error
             finally:
                 error = None  # or it and this frame would keep each other
@@ -624,10 +628,22 @@ class FeatureHubConfig:
             newest = self.get_or_create_edge_service()
             return newest
         finally:
-            if older is not None and older is not newest:
-                if isinstance(older, EdgeService):
-                    older._replaced = True
-                older.close()
+            self._close_older(older, newest)
+
+    @staticmethod
+    def _close_older(older: Optional[EdgeService], newest: Optional[EdgeService]):
+        if older is not None and older is not newest:
+            if isinstance(older, EdgeService):
+                older._replaced = True
+            older.close()
+
+    # around what makes the connection with this number: what it reports on this thread is ignored once another has replaced
+    # it, unless that one is the same object
+    def _reporting(self, number: int, edge: Optional[EdgeService] = None):
+        if not isinstance(self._repository, FeatureHubRepository):
+            return nullcontext()
+        return self._repository.making(lambda: self._replacements != number and
+                                       (edge is None or self._edge_service is not edge))
 
     # what contexts fetch with: None once the config is closed
     def _current_edge_service(self) -> Optional[EdgeService]:

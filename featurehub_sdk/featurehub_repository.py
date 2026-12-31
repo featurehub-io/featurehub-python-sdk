@@ -1,6 +1,7 @@
 import copy
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional, List, Dict, Set, Tuple
 
@@ -222,6 +223,12 @@ class FeatureHubRepository(InternalFeatureRepository):
         # meanwhile already know, so they are told if it goes back
         self._untold_readiness = False
         self._told_early: List[ReadinessListener] = []
+        # what the first of the connections being made had found, until the newest one has been made, or can't be: the
+        # number of the connection before it, whether that had failed or was stale, whether readiness was Failed, and how
+        # many full sets had come
+        self._before_making: Optional[Tuple[int, bool, bool, bool, int]] = None
+        # how many full sets have come that aren't a store's
+        self._sets_received = 0
         # a full set of features has been received, so a failure can no longer make readiness Failed
         self._had_features = False
         # notifications come from the edge service's thread while the application reads and listens on others
@@ -233,9 +240,6 @@ class FeatureHubRepository(InternalFeatureRepository):
         self._raw_update_listeners = []
         # FeatureHub's updates that have been applied, but whose raw update listeners have not all been told yet
         self._raw_updates_in_flight = 0
-        # the same, for the SDK's own listeners, which are called at once by whoever brings the update (they are marked
-        # _quick: they return at once, and call nothing of the application's)
-        self._quick_updates_in_flight = 0
         self._features_changed_listeners: List[Callable[[List[str]], None]] = []
         self._feature_listeners: Dict[str, list] = {}
         # while a notification is applied: (key, whether its value or lock changed) for each feature it changed
@@ -293,17 +297,17 @@ class FeatureHubRepository(InternalFeatureRepository):
 
     # for a store that is the only source (a read-only config): its full set replaces what is held, whatever the
     # versions and ids (feature-store.yaml read_only.repository.full_sets)
-    def replace_features(self, features: List[dict], source: str) -> None:
-        self.__notify('features', features, source, replaces=_always)
+    # unless: asked in the same step, whether they are no longer wanted. returns whether they were used
+    def replace_features(self, features: List[dict], source: str, unless: Optional[Callable[[], bool]] = None) -> bool:
+        return self.__notify('features', features, source, unless, replaces=_always)
 
     # for a feature store: applies its full set unless FeatureHub has sent something the store has not handled yet,
     # which the set could undo (feature-store.yaml refresh_must_not_replace_newer): an update whose listeners are still
     # being told, or one the store says is waiting. checked and applied in one step. returns whether it was applied
     def notify_stored_features(self, features: List[dict], source: str, waiting: Callable[[], bool]) -> bool:
-        # the redis store's listener is a quick one, so nothing it loads waits for the application's listeners
-        def in_flight() -> int:
-            return self._quick_updates_in_flight if source == SOURCE_REDIS_STORE else self._raw_updates_in_flight
-        return self.__notify('features', features, source, lambda: in_flight() > 0 or waiting())
+        # the redis store has been told of an update by the time it has been applied (its listener is a quick one)
+        return self.__notify('features', features, source, lambda: waiting() or (
+            source != SOURCE_REDIS_STORE and self._raw_updates_in_flight > 0))
 
     def __notify(self, status: str, data: Optional, source: str, unless: Optional[Callable[[], bool]] = None,
                  replaces: Replaces = _never) -> bool:
@@ -327,7 +331,6 @@ class FeatureHubRepository(InternalFeatureRepository):
             slow = [listener for listener in raw_listeners if listener not in quick]
             tells_changes = any(self._feature_listeners.get(key) for key, _ in changes) or \
                 (bool(changes) and bool(self._features_changed_listeners))
-            self._quick_updates_in_flight += in_flight
             self._raw_updates_in_flight += in_flight
 
             def tell():
@@ -348,14 +351,19 @@ class FeatureHubRepository(InternalFeatureRepository):
                 else None
             if told is None:
                 self._raw_updates_in_flight -= in_flight
+            # the SDK's own listeners are told at once, in the order the changes are made, and before any of the
+            # application's. they are marked _quick: they return at once, and call nothing of the repository's or the
+            # application's, which is why this lock can be held
+            errors = []
+            for listener in quick:
+                try:
+                    listener(raw)
+                except Exception as err:
+                    errors.append(err)
+        for err in errors:  # not holding the lock, as a logger may wait for another thread that uses this
+            log.error("featurehub repository listener failed", exc_info=err)
         if status == 'features' and data is not None and not isinstance(data, list):
             log.error("ignoring featurehub features that are not a list: %s", type(data).__name__)
-        try:
-            for listener in quick:
-                self.__call_listener(listener, raw)
-        finally:
-            with self._lock:
-                self._quick_updates_in_flight -= in_flight
         self.__wait(told)
         return True
 
@@ -443,6 +451,7 @@ class FeatureHubRepository(InternalFeatureRepository):
             self._awaiting_context = False
             if source not in STORE_SOURCES:
                 self._featurehub_sent = self._featurehub_current = True
+                self._sets_received += 1
             elif replaces is _always:
                 self._only_source_sent = True
             if self._readiness == Readiness.NotReady:
@@ -516,17 +525,26 @@ class FeatureHubRepository(InternalFeatureRepository):
             self._being_made += 1
             number, failed, stale = self._connection_number, self._connection_failed, self._environment_stale
             self._connection_failed = self._environment_stale = False
-            changed = self._readiness == Readiness.Failed
+            now_failed = changed = self._readiness == Readiness.Failed
+            received = self._sets_received
+            if self._before_making is not None:  # it replaces one that was never used, so that one's changes go too
+                previous, had_failed, was_stale, was_changed, received = self._before_making
+                failed, stale, changed = failed or had_failed, stale or was_stale, changed or was_changed
+            self._before_making = previous, failed, stale, changed, received
             # a store may have brought features since it failed
             waiting = Readiness.Stale if self._had_features else Readiness.NotReady
-            if changed:
+            if now_failed:
                 self.__set_readiness(waiting)
                 self._untold_readiness = True
 
         def tell():
             with self._lock:
                 self.__made()
-                listeners = list(self._readiness_listeners) if self._untold_readiness else []
+                # one that has been replaced already changes nothing: the newest one tells them
+                newest = self._connection_number == number
+                if newest:
+                    self._before_making = None
+                listeners = list(self._readiness_listeners) if newest and self._untold_readiness else []
                 readiness = self._readiness
             if listeners:
                 self.__tell(lambda: self.__tell_readiness(listeners, readiness))
@@ -536,9 +554,10 @@ class FeatureHubRepository(InternalFeatureRepository):
                 listeners, untold, told_early = [], [], []
                 if self._connection_number == number:
                     self._connection_number = previous
+                    self._before_making = None
                     self._connection_failed = self._connection_failed or failed
                     self._environment_stale = self._environment_stale or stale
-                    if changed and self._readiness == waiting:
+                    if changed and self._readiness == waiting and self._sets_received == received:
                         self.__set_readiness(Readiness.Failed)
                         self._untold_readiness = False
                         told_early, self._told_early = self._told_early, []
@@ -609,11 +628,15 @@ class FeatureHubRepository(InternalFeatureRepository):
     # waits (blocking) until features have been received or the connection has failed before any, for up to timeout
     # seconds (None waits for ever), and returns the readiness then
     def wait_for_ready(self, timeout: Optional[float] = None) -> Readiness:
-        with self._lock:
-            self._readiness_changed.wait_for(lambda: self._readiness != Readiness.NotReady, timeout)
-            readiness = self._readiness
-        self._listener_thread.settle()  # as a rule its listeners have been told by now too
-        return readiness
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self._lock:
+                self._readiness_changed.wait_for(lambda: self._readiness != Readiness.NotReady, None if deadline is None
+                                                 else max(deadline - time.monotonic(), 0))
+            self._listener_thread.settle()  # as a rule its listeners have been told by now too
+            readiness = self._readiness  # one of them may have replaced a connection that failed
+            if readiness != Readiness.NotReady or (deadline is not None and time.monotonic() >= deadline):
+                return readiness
 
     # must be called holding self._lock
     def __set_readiness(self, readiness: Readiness):

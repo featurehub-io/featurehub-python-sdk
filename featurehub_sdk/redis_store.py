@@ -23,6 +23,7 @@ except ImportError as e:  # pragma: no cover - only without the extra
 
 from featurehub_sdk.edge_service import _error_kind, _error_trace, _without_secrets
 from featurehub_sdk.feature_snapshot import features_sha, is_version
+from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, \
     FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
 
@@ -537,15 +538,18 @@ class RedisFeatureStore(FeatureStore):
             sha, features = stored
             self._latest += 1
             this = self._latest
-        # the only source, so it replaces what is held, whatever the versions
-        replace = getattr(self._repository, 'replace_features', None)
-        if replace is not None:
-            replace(features, SOURCE_REDIS_STORE)
+        # the only source, so it replaces what is held, whatever the versions. not if another thread has read it since
+        if isinstance(self._repository, FeatureHubRepository):
+            self._repository.replace_features(features, SOURCE_REDIS_STORE, lambda: self._latest != this)
         else:  # a repository of your own
-            self._repository.notify('features', features, SOURCE_REDIS_STORE)
+            replace = getattr(self._repository, 'replace_features', None) or \
+                (lambda *given: self._repository.notify('features', *given))
+            replace(features, SOURCE_REDIS_STORE)
         with self._operating():
-            # another thread has read it since, and either may have been the last to give the repository its features
-            self._last_sha = sha if self._latest == this else None
+            if self._latest == this:
+                self._last_sha = sha
+            elif not isinstance(self._repository, FeatureHubRepository):
+                self._last_sha = None  # either may have been the last to give it its features
 
     # whether FeatureHub's updates are waiting to be written. if not, the repository is about to be given features, so
     # they are known: changed here, as no update can reach the repository in between
@@ -589,7 +593,8 @@ class RedisFeatureStore(FeatureStore):
                 incoming = [update.feature]
             else:
                 deleted = update.feature
-                removed = [f for f in last if _is_same(f, deleted)]
+                # by id as well, if this process had it: another's copy may have the key it had before it was renamed
+                removed = [f for f in last if _is_same(f, deleted)] + gone
                 if deleted.get('id') is not None:
                     removed.append(deleted)
             self._removing = []
@@ -663,7 +668,9 @@ class RedisFeatureStore(FeatureStore):
                 if base is None:  # Redis has nothing, or has lost it (the sha can outlive its features)
                     base = self._known if self._known is not None else self._last_features
                     if self._known is not None and self._last_features is None and self._seen is not None:
-                        base = self._as_sent(_merge(self._known, self._seen))
+                        # what a full set leaves out isn't there either, unless it has been made again
+                        seen = [f for f in self._seen if _version(f) > received.get(f['id'], -1)]
+                        base = self._as_sent(_merge(self._known, seen))
                 if base is not None:
                     base = self._without_unremoved(base)
             if base is None:

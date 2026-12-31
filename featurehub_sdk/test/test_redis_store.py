@@ -215,7 +215,6 @@ class RedisStoreConformanceTest(TestCase):
             if not isinstance(update, FeaturesReceived):
                 applied.set()
                 carry_on.wait(5)
-        slow._quick = True  # as the store's own is
         self.repo.register_raw_update_listener(slow)  # told before the store
         store = self._attach()
         self.repo.notify('features', [_f('ling')])
@@ -225,7 +224,7 @@ class RedisStoreConformanceTest(TestCase):
         featurehub.start()
         self.assertTrue(applied.wait(5))
         store.refresh()
-        self.assertEqual(self._held(), ['ling:1', 'orm:1'])
+        self.assertIn('orm:1', self._held())  # tofu has come too if orm has been written by now
         carry_on.set()
         featurehub.join()
         store.flush()
@@ -367,7 +366,6 @@ class RedisStoreConformanceTest(TestCase):
         def slow(update):
             told.set()
             carry_on.wait(5)
-        slow._quick = True  # as the store's own is
         self.repo.register_raw_update_listener(slow)  # told before the store
         featurehub = threading.Thread(target=self.repo.notify, args=('feature', _f('fiona')))
 
@@ -376,7 +374,9 @@ class RedisStoreConformanceTest(TestCase):
             told.wait(5)
         self.redis.before_read = featurehub_answers
         self._attach()
-        self.assertEqual(self._held(), ['fiona:1'])
+        # the store knows of it, so what Redis has doesn't wait for a listener of the application's
+        self.assertTrue(told.is_set() and not carry_on.is_set())
+        self.assertEqual(self._held(), ['fiona:1', 'ling:1'])
         carry_on.set()
         featurehub.join()
         deadline = time.monotonic() + 5

@@ -166,6 +166,8 @@
         - listeners are called on a thread of the SDK's own, in order, and nothing else waits more than about half a second
           for one: a slow listener no longer holds up polling, streaming, a feature store, init(), build() or close()
         - a connection that finishes being made after a newer one has replaced it changes nothing, whatever it reported
+        - a thread waiting for a connection to be made no longer waits once the config is closed or the connection replaced
+        - init(wait_for_ready=...) carries on waiting if a listener replaces a connection that has failed
         - the SDK holds no lock when it logs, so a logger may use the SDK from another thread
         - a feature no longer loses its value when a store still has a renamed feature under the key it has taken
         - aligned with featurehub-protocol.yaml 1.28.13, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.4
