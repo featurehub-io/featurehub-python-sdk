@@ -313,7 +313,18 @@ def _encode_matches(pattern: re.Pattern, text: str) -> str:
 
 # a URL as (the part before the query, the query), without its fragment. what a query can't have is encoded, a % that
 # starts no escape included, and nothing else is changed (featurehub_edge.request_url.invalid_characters)
+# raises ValueError for a URL whose host name has a % in it: most likely a mistyped password, which some parsers would
+# decode, and others quote in an error (featurehub-protocol.yaml featurehub_edge.request_url.host_name_escapes). an IPv6
+# address can have one, as can a user name and a password. it has no scheme if that was left out
+def _check_host_name(url: str) -> None:
+    host = re.sub(r'^([^/?#]*:)?//', '', url).lstrip('/')
+    host = re.split(r'[/?#]', host, maxsplit=1)[0].rpartition('@')[2]
+    if '%' in host and not host.startswith('['):
+        raise ValueError('the URL is not valid')
+
+
 def _split_url(url: str) -> Tuple[str, str]:
+    _check_host_name(url)
     base, _, query = url.split('#', 1)[0].partition('?')
     return base, _encode_matches(_NOT_IN_A_QUERY, re.sub('[\t\r\n]', '', query))
 
@@ -429,7 +440,8 @@ class EdgeService:
 
     # it replaces a connection that was closed, and is for the same user: called before anything is fetched, with the
     # context last built (as context_change() is given it), or None if there has been none. its first request should have
-    # that context. a context_header set here tells contexts that it is being fetched for, so nothing asks again.
+    # that context. a context_header set here tells contexts that it is being fetched for, so nothing asks again. one of
+    # your own takes the repository's receiver_for_context(header) here too, which makes it the current context.
     # started: the one it replaces had been started, so reading a feature may start this one, if it polls passively
     def carry_on(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]], started: bool):
         pass

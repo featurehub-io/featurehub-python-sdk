@@ -1,4 +1,4 @@
-# featurehub-protocol.yaml 1.28.0 to 1.28.5: each test names the conformance check or rule it is for
+# featurehub-protocol.yaml 1.28.0 to 1.28.6: each test names the conformance check or rule it is for
 import asyncio
 import contextlib
 import io
@@ -163,7 +163,9 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
              'http:ling:tofu-pw@fiona.invalid', 'https:/ling:tofu-pw@fiona.invalid/chago?q=tofu-query',
              'http://ling:1/tofu-pw?char-siu@fiona.invalid', 'http://ling:1/tofu-pw#char-siu@fiona.invalid',
              'http://ling:1/tofu-pw%40fiona.invalid', 'http://ling:1?tofu-pw@fiona.invalid',
-             'http://tofu-pw%40fiona.invalid/',
+             # an escape in the host name
+             'http://tofu-pw%40fiona.invalid/', 'http://tofu-pw%2Fx/', 'http://tofu-pw%C3%A9/',
+             'tofu-pw%40fiona.invalid/', 'tofu-pw%2Fx/', 'tofu-pw%C3%A9/',
              # neither http nor https, so nothing of it is logged
              'ling://tofu-pw/chago', 'ling://tofu-pw@char-siu:8080/chago', '//tofu-pw/chago')
 
@@ -204,7 +206,8 @@ class NotAUrlTest(TestCase):  # stack-traces and urls-in-logs, with a host that 
                             text.truncate(0)
                             text.seek(0)
                         lines = [*logged.splitlines(), *written.splitlines(), *(_recorded(err) if err else [])]
-                        self.assertEqual([line[:200] for line in lines if any(s in line for s in self.SECRETS)], [])
+                        found = [line[:200] for line in lines if any(s in line.lower() for s in self.SECRETS)]
+                        self.assertEqual(found, [])
 
 
 # Python's own init() is what a provider's initialisation would be: there is no OpenFeature provider yet

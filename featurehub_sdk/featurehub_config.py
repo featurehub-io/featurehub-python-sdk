@@ -11,8 +11,8 @@ import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
     InternalFeatureRepository, Readiness
-from featurehub_sdk.edge_service import EdgeService, parse_duration, _error_trace, _UserContext, \
-    _without_secrets
+from featurehub_sdk.edge_service import EdgeService, parse_duration, _check_host_name, _error_trace, \
+    _UserContext, _without_secrets
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, environment_id_of
 from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
@@ -176,6 +176,7 @@ class FeatureHubConfig:
             if edge_url or api_keys:
                 raise TypeError('features_url gets the features from your own server: give it without edge_url and '
                                 'api_keys')
+            _check_host_name(self._features_url)
             self._edge_url = self._features_url
             self._api_keys = []
             self._client_eval = not send_context
@@ -202,6 +203,7 @@ class FeatureHubConfig:
 
         # the path ends with a slash, so features can be added to it (a query string in the host is kept after it)
         try:
+            _check_host_name(self._edge_url)
             parts = urlsplit(self._edge_url)
         except ValueError:  # its error can have the URL in it
             raise ValueError('edge_url is not a valid URL') from None
@@ -213,6 +215,8 @@ class FeatureHubConfig:
 
     def _setup(self, repository: Optional[InternalFeatureRepository], headers: Optional[Dict[str, str]] = None):
         self._edge_service = None
+        # one has been made, so the next replaces it
+        self._had_connection = False
         # guards the edge service, the stores attached and whether the config is closed, so that threads starting it at
         # once make one connection, and nothing makes one after close() (featurehub-protocol.yaml
         # transport.one_connection)
@@ -359,19 +363,19 @@ class FeatureHubConfig:
         def remaining() -> Optional[float]:
             return None if wait_for_ready is None else max(started + wait_for_ready - time.monotonic(), 0)
 
-        tell_listeners = None
         with self._lock:
             if self._closed:
-                # a rejected key, or a stale environment, was the last connection's
-                new_connection = getattr(self._repository, 'new_connection', None)
-                tell_listeners = new_connection() if new_connection is not None else None
                 # with a server evaluated key it is still for the same one user (featurehub-protocol.yaml
                 # providers.context_change.single_context.one_user_enforced.afterwards)
                 if self._features_url:
                     self._user_context.new_connection()
             self._closed = False
-        if tell_listeners is not None:
-            tell_listeners()
+        try:
+            # before the stores are attached, so that what they hold isn't taken for a stopped connection's
+            self.get_or_create_edge_service()
+        except Exception:
+            self.close()
+            raise
 
         target = self._store_target()
         for store in self._ordered_stores():
@@ -531,19 +535,26 @@ class FeatureHubConfig:
     # checks to see if we already have an edge service, and if we don't, ask the provider to create
     # one for us. once the config is closed it is one that never connects, until init() is called again
     def get_or_create_edge_service(self) -> EdgeService:
-        tell_listeners = None
+        tell_listeners = []
         with self._lock:
             if self._closed:
                 return _NoEdgeService()
             if self._edge_service is None:
                 edge = self._create_edge_service()
+                # a rejected key, or a stale environment, was the last connection's. one of your own that is used again,
+                # and has stopped, is still that one
+                new_connection = getattr(self._repository, 'new_connection', None)
+                if new_connection is not None and self._had_connection and \
+                        getattr(edge, '_stopped_for_good', False) is not True:
+                    tell_listeners.append(new_connection())
+                self._had_connection = True
                 if self._user_context.mark():  # it asks for the current context, and what is held is an earlier one's
                     own = getattr(self._repository, '_change_context_with', None)
-                    tell_listeners = own(lambda: True) if own is not None else self._repository.not_ready
+                    tell_listeners.append(own(lambda: True) if own is not None else self._repository.not_ready)
                 self._edge_service = edge
             edge = self._edge_service
-        if tell_listeners is not None:
-            tell_listeners()
+        for tell in tell_listeners:
+            tell()
         return edge
 
     # what contexts fetch with: None once the config is closed

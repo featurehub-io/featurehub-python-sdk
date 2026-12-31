@@ -163,7 +163,7 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.28.5, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.2
+        - aligned with featurehub-protocol.yaml 1.28.7, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.2
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
@@ -176,6 +176,10 @@
               it can't undo what the connection that replaced it has fetched
             - a listener is no longer told that the connection failed, the environment is stale or the config isn't ready
               once that has stopped being true, as when another listener has already made a new connection
+            - a connection that replaces one whose key was rejected, or whose environment was stale, starts afresh, however
+              it is replaced: `connection_failed` and `environment_stale` are false again, and its features make the
+              repository Ready. Only `close()` and `init()` did that. A listener is told again if it stops too
+            - a URL whose host name has a `%` in it is refused with a `ValueError`: it is most likely a mistyped password
             - an `edge_provider` may return the same edge service each time: it fetches again after `close()` and `init()`
             - a context changed after polling had stopped for good (a rejected key, or a stale environment) gets its own
               features from the next connection, even if their versions are lower

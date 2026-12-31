@@ -8,8 +8,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import urllib3
 
-from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _edge_url, _env_seconds, _error_kind, _error_trace, \
-    _loggable_url, _no_retries, _pool_manager, _request_headers, _request_within, minimum_server_poll_interval
+from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _check_host_name, _edge_url, _env_seconds, _error_kind, \
+    _error_trace, _loggable_url, _no_retries, _pool_manager, _request_headers, _request_within, minimum_server_poll_interval
 from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_current
 from featurehub_sdk.version import sdk_version
 
@@ -48,6 +48,7 @@ class PollingRequest:
 
     def __init__(self, edge_url: str, api_keys: List[str], repository: FeatureHubRepository,
                  headers: Optional[Dict[str, str]] = None):
+        _check_host_name(edge_url)
         self._edge_url = edge_url
         self._api_keys = list(api_keys)
         self._repository = repository

@@ -137,7 +137,7 @@ class PollingEdgeService(EdgeService):
                 # nothing that a request for an earlier context brings is used, a rejection included: the new context's
                 # finds out for itself (featurehub-protocol.yaml providers.context_change.requests.superseded)
                 return FetchResult(FetchOutcome.DISCARDED, status=result.status, context_number=result.context_number)
-            if self._cancel:  # closed meanwhile, and another connection may have replaced it
+            if self._is_closed():  # closed meanwhile, and another connection may have replaced it
                 return FetchResult(FetchOutcome.DISCARDED, status=result.status, context_number=result.context_number)
             if result.outcome in (FetchOutcome.FEATURES, FetchOutcome.STALE):  # only a 200 or 236 body changes it
                 self._apply_poll_interval(result.poll_interval)
@@ -163,10 +163,10 @@ class PollingEdgeService(EdgeService):
     # whether it was closed while the request was in flight, so the response is no longer wanted. without self._cond, as
     # the repository asks holding its own lock
     def _is_closed(self) -> bool:
-        return self._cancel
+        return self._cancel or self._replaced
 
     def _still_wanted(self) -> bool:
-        return not self._cancel
+        return not self._is_closed()
 
     # FeatureHub's pollInterval replaces the interval, shorter or longer; with none the configured one applies again.
     # it never starts polling again when the configured interval is 0 (poll once)

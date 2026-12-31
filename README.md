@@ -138,7 +138,10 @@ specifications. Most applications need no code changes, but go through these ste
     `repository.receiver_for_context(header)`, taken in `context_change()` and kept by each request made for that context.
     It has `notify()` and `mark_environment_stale()`, and ignores whatever arrives after the context has changed again.
     Calling `repository.notify()` directly still works, but features that arrive late would be taken for the new
-    context's.
+    context's. It should also implement `carry_on(header, attributes, started)`, which is called on a new edge service
+    before it fetches anything. If `header` isn't `None`, a context has already been built: set `context_header` to it,
+    take the receiver for it, and send it with the first request. Otherwise, after a reconnection, the features are
+    fetched without your user's context until it is built again.
 
 14. **One user for each server evaluated key.** `build()` raises an `AnotherUserError` for a context with another
     `user_key` than the first one built, signing in and signing out included. Create a new `FeatureHubConfig` for another
@@ -275,6 +278,8 @@ makes one more request, with the current context.
 You can change this while your application runs: call `use_polling_edge_service()` again, which closes the connection,
 then `await config.init()` to start the new one. Contexts you already have carry on with it. `await context.build()`
 starts it too and, with passive polling, so does reading a feature. After `config.close()` only `init()` connects again.
+The new connection starts afresh, even if the last one was rejected or its environment was stale: until its features
+arrive, the ones you have are still used.
 
 Each polling request times out after 12 seconds, which can be changed with the environment variable
 `FEATUREHUB_POLLING_REQ_TIMEOUT`.
@@ -296,7 +301,8 @@ Check for FeatureHub Repository readiness:
   being fetched, or FeatureHub has stopped sending updates for good. `config.connection_failed` (the API key was
   rejected) and `config.environment_stale` (the environment is stale) say whether it has stopped
 - `Readiness.Failed`: the API key was rejected before any features were received. This is final until the config is
-  started again: if a feature store supplies features later they are used, but `is_ready()` stays false
+  started again, or its connection is replaced: if a feature store supplies features later they are used, but
+  `is_ready()` stays false
 
 `init()` waits for the first poll when polling, but returns as soon as a stream has been started. To wait until the
 features have arrived, give it the longest time to wait, in seconds (loading any feature stores and the first poll
@@ -328,6 +334,10 @@ if the config has one (a read-only config always does), create a new config and 
 You can also listen for these changes. Each register call returns a function that removes the listener. Listeners are
 called on the thread that delivered the change (usually the SDK's polling or streaming thread), so they should return
 quickly; an exception in one is logged and doesn't affect the others.
+
+`Readiness.Stale` means there are features to use, just as `Readiness.Ready` does. If you use a listener to wait for the
+first features, carry on for either: when the first features arrive and FeatureHub then stops sending updates, the
+listener may only be told `Stale`.
 
 ```python3
 from featurehub_sdk.client_context import Readiness

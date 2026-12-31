@@ -208,6 +208,8 @@ class FeatureHubRepository(InternalFeatureRepository):
         self._environment_stale = False
         # the connection updating the repository has permanently failed (separate from readiness)
         self._connection_failed = False
+        # how many connections have replaced another: an event is about the one there was when it was raised
+        self._connection_number = 0
         # a full set of features has been received, so a failure can no longer make readiness Failed
         self._had_features = False
         # notifications come from the edge service's thread while the application reads and listens on others
@@ -258,8 +260,8 @@ class FeatureHubRepository(InternalFeatureRepository):
 
     # for an edge service of your own that is sent the context (EdgeService.context_change()): the context whose
     # x-featurehub header this is becomes the current one, the repository is Stale until its features arrive, and what
-    # is given to a receiver of any earlier context is ignored from now on. call it in context_change() (and with '' for
-    # what is fetched before there is a context), and have each request notify through the receiver of the context it
+    # is given to a receiver of any earlier context is ignored from now on. call it in context_change() and carry_on()
+    # (and with '' for what is fetched before there is a context), and have each request notify through the receiver of the context it
     # was sent for. notify() on the repository itself counts as for the current context, whichever that is
     def receiver_for_context(self, header: Optional[str]) -> ContextReceiver:
         with self._lock:
@@ -297,6 +299,7 @@ class FeatureHubRepository(InternalFeatureRepository):
             broadcast = self.__apply_notification(status, data, events, replaces, source)
             after = self._readiness
             changes, self._changes = self._changes, []
+            connection = self._connection_number
             self._raw_updates_in_flight += in_flight
             # those told are the ones there now: one added later is given the readiness as it is by then
             readiness_listeners = list(self._readiness_listeners) if broadcast or after != before else []
@@ -305,7 +308,7 @@ class FeatureHubRepository(InternalFeatureRepository):
             # readiness first: a listener told the connection failed can rely on readiness already being Stale or Failed
             self.__tell_readiness(readiness_listeners, after)
             for listeners in events:
-                self.__tell_event(listeners, lambda: self._connection_failed)
+                self.__tell_event(listeners, connection)
             self.__tell_changes(changes, status != 'features' or had_features)
             if raw is not None:
                 self.__call_listeners(self._raw_update_listeners, raw)
@@ -425,8 +428,9 @@ class FeatureHubRepository(InternalFeatureRepository):
             self._environment_stale = True
             readiness_listeners = self.__make_stale()
             listeners = list(self._environment_stale_listeners)
+            connection = self._connection_number
         self.__tell_readiness(readiness_listeners, Readiness.Stale)
-        self.__tell_event(listeners, lambda: self._environment_stale)
+        self.__tell_event(listeners, connection)
         return True
 
     # must be called holding self._lock. what is held is now the previous context's. returns the listeners to tell
@@ -442,11 +446,12 @@ class FeatureHubRepository(InternalFeatureRepository):
         self._readiness = Readiness.Stale
         return list(self._readiness_listeners)
 
-    # for a config that is started again after it was closed: its new connection hasn't failed, nor said that the
-    # environment is stale, so features from it can make the repository Ready again. the features held stay. returns
-    # what tells the listeners, if readiness changed
+    # for a connection that replaces another: it hasn't failed, nor been told that the environment is stale, so features
+    # from it can make the repository Ready again (featurehub-protocol.yaml transport.replaced_connection.starts_afresh).
+    # the features held stay. returns what tells the listeners, if readiness changed
     def new_connection(self) -> Callable[[], None]:
         with self._lock:
+            self._connection_number += 1
             self._connection_failed = self._environment_stale = False
             changed = self._readiness == Readiness.Failed
             if changed:
@@ -514,16 +519,16 @@ class FeatureHubRepository(InternalFeatureRepository):
         return remove
 
     # a listener may have changed it, or made a new connection, before the next one is told: that one is only told what
-    # is still true (featurehub-protocol.yaml transport.replaced_connection.nothing_from_the_old_one). all have been
-    # told of a readiness that has changed since
+    # is still true (featurehub-protocol.yaml repository.connection_events.still_true). all have been told of a
+    # readiness that has changed since
     def __tell_readiness(self, listeners: List[ReadinessListener], readiness: Readiness):
         for listener in listeners:
             if self._readiness == readiness:
                 self.__call_listener(listener, readiness)
 
-    def __tell_event(self, listeners: List[EventListener], still_true: Callable[[], bool]):
+    def __tell_event(self, listeners: List[EventListener], connection: int):
         for listener in listeners:
-            if still_true():
+            if self._connection_number == connection:  # if it has been replaced, the new one's events are its own
                 self.__call_listener(listener)
 
     def __call_listeners(self, listeners: list, *args):
