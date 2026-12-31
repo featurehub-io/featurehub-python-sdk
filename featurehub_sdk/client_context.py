@@ -589,15 +589,15 @@ class ServerEvalFeatureContext(ClientContext):
         # before asking which connection there is, so that one that replaces it from now on starts with this context
         number = self._user_context.change(new_header, attributes)
 
-        replaced = None
+        replaced, times = None, 0  # the edge service it was last given to, and how many times that had been reused
         while True:
             edge = self._current_edge if self._get_edge is None else self._get_edge()
             if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
                 if self._user_context.mark(number):  # but they are not for these attributes
                     self._repository.not_ready()
                 return self
-            this = (edge, getattr(edge, '_times_reused', 0))  # the same one may have been given again
-            if this == replaced:
+            reused = getattr(edge, '_times_reused', 0)
+            if edge is replaced and reused == times:  # not if the same one has been given again
                 return self
             try:
                 # compared with the context the edge service has, not one this object last sent: another context may
@@ -625,7 +625,7 @@ class ServerEvalFeatureContext(ClientContext):
                             self._user_context.mark(number)
             finally:
                 _close_if_replaced(edge, self._get_edge)
-            replaced = this  # if it has been, the features are the new connection's to bring
+            replaced, times = edge, reused  # if it has been, the features are the new connection's to bring
 
     def build_sync(self) -> ClientContext:
         asyncio.run(self.build())

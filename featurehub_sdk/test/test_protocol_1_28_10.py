@@ -1,6 +1,7 @@
 # featurehub-protocol.yaml 1.28.10 and feature-store.yaml 1.14.2: each test names the conformance check or rule it is for
 import asyncio
 import threading
+import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -128,6 +129,9 @@ class ReplacedWhileBeingMadeTest(TestCase):  # replaced-while-being-made
                 config.repository().register_connection_failed_listener(
                     lambda: read.append(config.new_context().feature('ling-orm').get_string))
                 edge = config.get_or_create_edge_service()
+                deadline = time.monotonic() + 5  # the listener waits for the connection to be made
+                while not read and time.monotonic() < deadline:
+                    time.sleep(0.005)
                 self.assertEqual((len(asked), read, edge.closed), (1, [None], 0))
                 self.assertIs(config.get_or_create_edge_service(), edge)
 

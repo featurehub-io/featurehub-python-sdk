@@ -139,9 +139,10 @@ class SnapshotRequest:
                     if wanted():  # they are not the features of the context wanted now
                         self._repository.not_ready()
                     return FetchResult(FetchOutcome.DISCARDED, status=resp.status)
-                # only kept once they are loaded, or a 304 would follow a failure and they would never be
+                # only kept once they are loaded, or a 304 would follow a failure and they would never be. nor if the
+                # connection was replaced while a listener was told
                 with self._lock:
-                    if self._context_number == number:
+                    if wanted() and self._context_number == number:
                         # the server's ETag, else its sha; with neither, no ETag (a client computes no SHA)
                         self._etag = resp.headers.get('etag') or (etag_for(snapshot.sha) if snapshot.sha else None)
                         self._etag_url = url

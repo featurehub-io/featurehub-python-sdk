@@ -215,6 +215,7 @@ class RedisStoreConformanceTest(TestCase):
             if not isinstance(update, FeaturesReceived):
                 applied.set()
                 carry_on.wait(5)
+        slow._quick = True  # as the store's own is
         self.repo.register_raw_update_listener(slow)  # told before the store
         store = self._attach()
         self.repo.notify('features', [_f('ling')])
@@ -366,6 +367,7 @@ class RedisStoreConformanceTest(TestCase):
         def slow(update):
             told.set()
             carry_on.wait(5)
+        slow._quick = True  # as the store's own is
         self.repo.register_raw_update_listener(slow)  # told before the store
         featurehub = threading.Thread(target=self.repo.notify, args=('feature', _f('fiona')))
 

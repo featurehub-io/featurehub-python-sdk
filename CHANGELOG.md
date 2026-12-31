@@ -163,7 +163,11 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.28.11, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.3
+        - listeners are called on a thread of the SDK's own, in order, and nothing else waits more than about half a second
+          for one: a slow listener no longer holds up polling, streaming, a feature store, init(), build() or close()
+        - a connection that finishes being made after a newer one has replaced it changes nothing, whatever it reported
+        - the SDK holds no lock when it logs, so a logger may use the SDK from another thread
+        - aligned with featurehub-protocol.yaml 1.28.12, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.4
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and

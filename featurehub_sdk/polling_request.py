@@ -148,9 +148,10 @@ class PollingRequest:
 
                 # only keep the etag once the body has been processed, otherwise a bad body would be followed by
                 # 304s for that etag and the features would never be fetched again. it belongs to the context it was
-                # fetched for, so it isn't kept if the context changed while the request was in flight
+                # fetched for, so it isn't kept if the context changed while the request was in flight, and to its
+                # connection, which may have been replaced while a listener was told
                 with self._lock:
-                    if 'etag' in resp.headers and self._context_number == number:
+                    if 'etag' in resp.headers and wanted() and self._context_number == number:
                         self._etag = resp.headers['etag']
 
                 # Cache-Control is for HTTP caches in front of Edge, never a polling interval: it is not read

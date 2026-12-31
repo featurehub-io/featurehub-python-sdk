@@ -117,12 +117,16 @@ class ListenerRegistrationTest(TestCase):
         return register(repo)
 
     def test_wait_for_ready_returns_when_features_arrive_as_it_registers(self):
-        self.assertEqual(self._race(lambda r: r.notify('features', [_f()]), lambda r: r.wait_for_ready(1)),
-                         Readiness.Ready)
-        got = []
-        run_threads(lambda: got.append(self._race(lambda r: r.notify('features', [_f()]),
-                                                  lambda r: r.wait_for_ready())), timeout=3)
-        self.assertEqual(got, [Readiness.Ready])
+        for timeout in (1, None):
+            repo, got = FeatureHubRepository(), []
+            wait = repo._readiness_changed.wait
+
+            def after_the_first_look(remaining=None):
+                threading.Thread(target=repo.notify, args=('features', [_f()]), daemon=True).start()
+                return wait(remaining)
+            with patch.object(repo._readiness_changed, 'wait', after_the_first_look):
+                run_threads(lambda: got.append(repo.wait_for_ready(timeout)), timeout=3)
+            self.assertEqual(got, [Readiness.Ready])
 
     def test_the_last_readiness_told_is_the_current_one(self):
         told = []
@@ -133,7 +137,12 @@ class ListenerRegistrationTest(TestCase):
         for happens, register in ((lambda r: r.notify('failed', None), 'register_connection_failed_listener'),
                                   (lambda r: r.mark_environment_stale(), 'register_environment_stale_listener')):
             told = []
-            self._race(happens, lambda r: getattr(r, register)(lambda: told.append(1)))
+            repos = []
+            self._race(happens, lambda r: (repos.append(r), getattr(r, register)(lambda: told.append(1))))
+            deadline = time.monotonic() + 5  # it could not be told while this thread held the lock
+            while not told and time.monotonic() < deadline:
+                time.sleep(0.005)
+            repos[0]._listener_thread.settle()
             self.assertEqual(told, [1], register)
 
 

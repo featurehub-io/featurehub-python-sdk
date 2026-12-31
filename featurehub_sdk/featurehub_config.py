@@ -7,6 +7,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import asyncio
 import threading
+from contextlib import nullcontext
 import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
@@ -31,10 +32,6 @@ CONNECT_INTERVAL_ENV = "FEATUREHUB_CONNECT_INTERVAL"
 # the 1.x polling interval, a number of seconds with no unit. read only by use_polling_edge_service(), as 1.x did, and
 # only when neither FEATUREHUB_CONNECT_TYPE nor FEATUREHUB_CONNECT_INTERVAL is set
 LEGACY_POLL_INTERVAL_ENV = "FEATUREHUB_POLL_INTERVAL"
-
-# how often (in seconds) a thread waiting for another to make a connection looks at whether that one is calling a listener
-_LOOK_AGAIN = 0.01
-
 
 # a store that an init() is attaching, or has attached
 class _Attachment:
@@ -475,15 +472,6 @@ class FeatureHubConfig:
     # starts getting features, giving up waiting (but not the request) after `timeout` seconds
     async def _start(self, timeout: Optional[float]):
         edge = self.get_or_create_edge_service()
-        with self._lock:
-            # another thread is making one, and is telling a listener something. waiting could be for ever, as the listener
-            # may be waiting for this, so that one is replaced
-            instead = isinstance(edge, _NoEdgeService) and not self._closed and \
-                self._making.get(self._replacements, threading.get_ident()) != threading.get_ident()
-            if instead:
-                self._take_edge_service()
-        if instead:
-            edge = self.get_or_create_edge_service()
         try:
             async with asyncio.timeout(timeout) as limit:
                 # polling joins a request that is already being made
@@ -559,17 +547,15 @@ class FeatureHubConfig:
 
     # checks to see if we already have an edge service, and if we don't, ask the provider to create
     # one for us. once the config is closed it is one that never connects, until init() is called again.
-    # it is made without holding self._lock, as what it reports meanwhile is told to listeners, and one may wait for another
-    # thread that uses this config (featurehub-protocol.yaml repository.connection_events.no_locks). other threads wait
-    # for it to be made
+    # it is made without holding self._lock, as what it reports meanwhile is told to listeners, and one may close or replace
+    # it (featurehub-protocol.yaml repository.connection_events.no_locks). other threads wait for it to be made, which a
+    # listener doesn't hold up for long
     def get_or_create_edge_service(self) -> EdgeService:
         with self._lock:
             while self._edge_service is None and not self._closed and self._replacements in self._making:
-                maker = self._making[self._replacements]
-                # what a listener reads, or has another thread read, while one is being made: there is none to use yet
-                if maker == threading.get_ident() or self._is_telling(maker):
+                if self._making[self._replacements] == threading.get_ident():  # the provider uses this config itself
                     return _NoEdgeService()
-                self._made.wait(_LOOK_AGAIN)
+                self._made.wait()
             if self._closed:
                 return _NoEdgeService()
             if self._edge_service is not None:
@@ -588,7 +574,9 @@ class FeatureHubConfig:
         error: Optional[BaseException] = None
         tell_listeners = []
         try:
-            edge = self._edge_service_provider(self._repository, self._api_keys, self._edge_url)
+            with self._repository.making(lambda: self._replacements != number) \
+                    if isinstance(self._repository, FeatureHubRepository) else nullcontext():
+                edge = self._edge_service_provider(self._repository, self._api_keys, self._edge_url)
             context = self._carry_on(edge, number)
         except BaseException as err:
             error = err
@@ -627,10 +615,6 @@ class FeatureHubConfig:
         if tell_listeners and self._edge_service is not edge:  # a listener has replaced it, or closed the config
             return self.get_or_create_edge_service()
         return edge
-
-    # whether that thread is calling a listener of the repository's. one of your own can't say
-    def _is_telling(self, thread: int) -> bool:
-        return isinstance(self._repository, FeatureHubRepository) and self._repository._is_telling(thread)
 
     # only one connection stays open: closes one that was replaced while it was being made, unless it is the newest too
     # (featurehub-protocol.yaml transport.replaced_connection.starts_afresh)

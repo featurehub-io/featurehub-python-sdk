@@ -21,6 +21,7 @@ WAIT = 1.5  # far longer than anything here takes, unless it hangs
 class _Waits:
     def __init__(self, action, when=lambda *args: True):
         self.action, self.when, self.called, self.hung, self.error = action, when, 0, False, None
+        self.finished = threading.Event()
 
     def __call__(self, *args):
         if self.called or not self.when(*args):
@@ -36,10 +37,12 @@ class _Waits:
         thread.start()
         thread.join(WAIT)
         self.hung = thread.is_alive()
+        self.finished.set()
 
 
 class NoLocksTest(TestCase):  # connection_events.no_locks, listeners-still-true
     def _check(self, listener):
+        self.assertTrue(listener.finished.wait(WAIT * 2))
         self.assertEqual((listener.called, listener.hung, listener.error), (1, False, None))
 
     # an application's own connection, which fails once it has been made, or while it is being made

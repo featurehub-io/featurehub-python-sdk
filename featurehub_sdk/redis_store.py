@@ -13,6 +13,7 @@ import queue
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from typing import AbstractSet, Deque, Dict, List, Mapping, Optional, Tuple
 
 try:
@@ -144,6 +145,8 @@ class RedisFeatureStore(FeatureStore):
         self._sha_key = ''
         # held during every Redis operation, so they run one at a time even if refresh() is called on another thread
         self._operation = threading.RLock()
+        # what to log once it is released, as a logger may wait for another thread that uses this store
+        self._problems: Deque[tuple] = deque()
         # of the features last read from Redis or written there; None while the repository lacks something Redis has,
         # so that the next refresh gives it that (feature-store.yaml redis_store.write.undelivered)
         self._last_sha: Optional[str] = None
@@ -349,6 +352,8 @@ class RedisFeatureStore(FeatureStore):
             # with what this process had that the update removes, which may be newer than what Redis has
             self._queue.put((update, [f for f in before if f['id'] not in held]))
 
+    _on_update._quick = True  # called at once, never after an application's listeners
+
     # must be called holding self._updates
     def _sent_again(self, features: List[dict]):
         for f in features:
@@ -423,7 +428,7 @@ class RedisFeatureStore(FeatureStore):
             if valid or not features:
                 self._found = True
                 return valid
-        log.error("ignoring unreadable features in redis key %s", self._features_key)
+        self._problems.append(("ignoring unreadable features in redis key %s", self._features_key))
         return None
 
     # the sha and features in Redis, or None if there are none or they are the ones last seen
@@ -447,9 +452,23 @@ class RedisFeatureStore(FeatureStore):
         while self._refresh_once():
             pass
 
+    # one Redis operation at a time. never used inside another
+    @contextmanager
+    def _operating(self):
+        try:
+            with self._operation:
+                yield
+        finally:
+            while True:
+                try:
+                    problem = self._problems.popleft()
+                except IndexError:
+                    break
+                log.error(*problem)
+
     # returns whether to refresh again, for what a write found
     def _refresh_once(self) -> bool:
-        with self._operation:
+        with self._operating():
             self._refresh_soon = False
             try:
                 stored = self._read_if_new()
@@ -485,7 +504,7 @@ class RedisFeatureStore(FeatureStore):
         # not if FeatureHub has sent something since, which these would replace. writing that finds whether these
         # have anything the repository doesn't
         if self._repository.notify_stored_features(current, SOURCE_REDIS_STORE, lambda: self._is_waiting(current, this)):
-            with self._operation:
+            with self._operating():
                 if self._latest == this:
                     self._last_sha = sha
         else:
@@ -506,7 +525,7 @@ class RedisFeatureStore(FeatureStore):
 
     # feature-store.yaml read_only.refresh. Redis failing, or having lost its features, leaves those held as they are
     def _refresh_read_only(self):
-        with self._operation:
+        with self._operating():
             try:
                 stored = self._read_if_new()
             except redis.RedisError:
@@ -524,7 +543,7 @@ class RedisFeatureStore(FeatureStore):
             replace(features, SOURCE_REDIS_STORE)
         else:  # a repository of your own
             self._repository.notify('features', features, SOURCE_REDIS_STORE)
-        with self._operation:
+        with self._operating():
             # another thread has read it since, and either may have been the last to give the repository its features
             self._last_sha = sha if self._latest == this else None
 
@@ -556,7 +575,7 @@ class RedisFeatureStore(FeatureStore):
         # what this process had of FeatureHub's that a full set leaves out, by id: it goes even if another process stored
         # it since, unless that one is newer, as it has then been made again
         received: Dict[str, float] = {}
-        with self._operation:
+        with self._operating():
             last = self._last_features or []
             if isinstance(update, FeaturesReceived):
                 # the features this process last saw in Redis that the set leaves out no longer exist; one another
@@ -613,7 +632,7 @@ class RedisFeatureStore(FeatureStore):
                 error = err
                 if self._closing.is_set():
                     break
-        log.error("gave up writing features to redis: %s", _redis_error(error))
+        self._problems.append(("gave up writing features to redis: %s", _redis_error(error)))
         return False
 
     # merges incoming into what Redis holds, without the removed ids or the deleted feature. returns False if there is

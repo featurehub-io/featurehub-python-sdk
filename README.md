@@ -332,8 +332,11 @@ already have use it. A closed Redis store can't be used again, so
 if the config has one (a read-only config always does), create a new config and store instead.
 
 You can also listen for these changes. Each register call returns a function that removes the listener. Listeners are
-called on the thread that delivered the change (usually the SDK's polling or streaming thread), so they should return
-quickly; an exception in one is logged and doesn't affect the others.
+called one at a time, in order, on a thread of the SDK's own (or, when you register one and there is already something to
+tell it, on yours). They should return quickly, as one that doesn't holds up the other listeners. Nothing else waits for
+a listener for more than about half a second, so if one takes longer, `build()`, `init()` or `close()` may return before
+it has finished. An exception in one is logged and doesn't affect the others. A listener that uses an asyncio event loop
+has to hand its work to that loop, with `loop.call_soon_threadsafe()` for example.
 
 `Readiness.Stale` means there are features to use, just as `Readiness.Ready` does. If you use a listener to wait for the
 first features, carry on for either: when the first features arrive and FeatureHub then stops sending updates, the
