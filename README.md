@@ -142,6 +142,9 @@ specifications. Most applications need no code changes, but go through these ste
     before it fetches anything. If `header` isn't `None`, a context has already been built: set `context_header` to it,
     take the receiver for it, and send it with the first request. Otherwise, after a reconnection, the features are
     fetched without your user's context until it is built again.
+    If it reports anything while it is being made, do that on the thread your `edge_provider` was called on. If another
+    connection has replaced it by then, the SDK ignores the report, but it can't tell which connection a report made on
+    a thread of your own came from.
 
 14. **One user for each server evaluated key.** `build()` raises an `AnotherUserError` for a context with another
     `user_key` than the first one built, signing in and signing out included. Create a new `FeatureHubConfig` for another

@@ -433,9 +433,12 @@ class FeatureHubRepository(InternalFeatureRepository):
                 return False
             # after a change of context the first full set replaces everything, whatever the versions: what is held was
             # for the attributes before it (featurehub-protocol.yaml repository.update_rule_new_context)
-            self.__update_features(_one_for_each_key(data, source == SOURCE_REDIS_STORE),
-                                   _always if self._awaiting_context else replaces, full_set=True,
-                                   late=self._is_late(source, replaces))
+            replaces_now = _always if self._awaiting_context else replaces
+            late, before_renames = self._is_late(source, replaces), []
+            if source in STORE_SOURCES and replaces_now is _never:
+                data, before_renames = self.__without_renamed(data, late)
+            self.__update_features(_one_for_each_key(data, source == SOURCE_REDIS_STORE) + before_renames,
+                                   replaces_now, full_set=True, late=late)
             self._had_features = True
             self._awaiting_context = False
             if source not in STORE_SOURCES:
@@ -714,6 +717,19 @@ class FeatureHubRepository(InternalFeatureRepository):
     # (featurehub-protocol.yaml repository.update_rule and renamed_feature). what is held afterwards is worked out first,
     # so that each key is changed, and its listeners told, once. late says the features are a store's, and may be from
     # before what FeatureHub has sent (out_of_date_store)
+    # a store's set can have a feature under its old key as well as the one that has taken that key since. it says nothing
+    # of that key, so it is taken out before one feature is chosen for each: returns the others, and those. they still
+    # count as there, so what is held is not removed (featurehub-protocol.yaml repository.out_of_date_store)
+    def __without_renamed(self, data: List[Any], late: bool) -> Tuple[List[Any], List[dict]]:
+        held = {f['id']: f for f in self._held_features() if f.get('id') is not None}
+        others, renamed = [], []
+        for feature in data:
+            now = held.get(feature.get('id')) if _is_valid(feature) else None
+            old = now is not None and now['key'] != feature['key'] and \
+                (now['version'] > feature['version'] or (late and now['version'] == feature['version']))
+            (renamed if old else others).append(feature)
+        return others, renamed
+
     def __update_features(self, data: List[dict], replaces: Replaces = _never, full_set: bool = False,
                           late: bool = False):
         for feature in data:

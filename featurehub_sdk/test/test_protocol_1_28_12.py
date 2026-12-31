@@ -101,6 +101,11 @@ class NothingWaitsTest(afresh._ShortIntervals):
         requests = len(hub.contexts)
         self.assertTrue(afresh._until(lambda: len(hub.contexts) > requests + 5, 2))
         self.assertTrue(afresh._until(lambda: redis._stored() >= [f'1:{requests + 3}:ling-orm'], 2))
+        # or FeatureHub's next set, which doesn't have it, would remove what the other process stores
+        edge = config.get_or_create_edge_service()
+        edge.update_interval(0)
+        self.assertTrue(afresh._until(lambda: edge._worker is None))
+        store.flush()
         redis._others_write(_f(version=100000), _f(key='tofu', fid='2'))
         self._in_time(store.refresh)  # and it gives the repository what another process stored
         self.assertEqual(config.repository().feature('tofu').get_version, 1)

@@ -167,7 +167,8 @@
           for one: a slow listener no longer holds up polling, streaming, a feature store, init(), build() or close()
         - a connection that finishes being made after a newer one has replaced it changes nothing, whatever it reported
         - the SDK holds no lock when it logs, so a logger may use the SDK from another thread
-        - aligned with featurehub-protocol.yaml 1.28.12, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.4
+        - a feature no longer loses its value when a store still has a renamed feature under the key it has taken
+        - aligned with featurehub-protocol.yaml 1.28.13, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.4
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and

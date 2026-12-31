@@ -577,6 +577,18 @@ class ServerEvalFeatureContext(ClientContext):
         # the attributes last built, which it goes back to if other ones are refused
         self._built: Dict[str, List[Any]] = {}
 
+    # before an edge service that doesn't do so itself is told the context with this number. a listener that is told may
+    # change the context again there and then, or ask for the same one: returns False if that leaves nothing to tell it, as
+    # the older context must not be asked for after the newer one
+    def _make_stale(self, edge: EdgeService, header: str, attributes: Dict[str, List[str]], number: int) -> bool:
+        # asked for again, after it failed: what a store has brought since is this context's, and stays in use
+        # (featurehub-protocol.yaml polling_transport.context_changed.same_context)
+        if edge._makes_repository_stale is True or self._user_context.is_marked(number):
+            return True
+        self._repository.not_ready()
+        return self._user_context.number == number and \
+            not (header == edge.context_header and edge.same_attributes(attributes))
+
     # raises AnotherUserError if its user key isn't that of the config's one user (none, or an empty one, is an
     # anonymous user). nothing is requested, and the features stay as they are
     async def build(self) -> ClientContext:
@@ -606,12 +618,11 @@ class ServerEvalFeatureContext(ClientContext):
                     await edge.same_context()  # its features may still be on their way, or have failed to come
                 elif replaced is not None and edge.context_header is not None:
                     await edge.same_context()  # changed again meanwhile: the newest context's features are waited for
+                elif not self._make_stale(edge, new_header, attributes, number):
+                    if edge.context_header is not None:
+                        await edge.same_context()
                 else:
                     edge.context_header = new_header
-                    # asked for again, after it failed: what a store has brought since is this context's, and stays in use
-                    # (featurehub-protocol.yaml polling_transport.context_changed.same_context)
-                    if edge._makes_repository_stale is not True and not self._user_context.is_marked(number):
-                        self._repository.not_ready()
                     try:
                         await edge.context_change(new_header, attributes)
                     except BaseException:
