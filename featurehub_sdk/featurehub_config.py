@@ -516,8 +516,9 @@ class FeatureHubConfig:
         # call to get the edge service method and then call that method with the parameters
         # we don't store this result as Server Evaluated clients need new
         edge = self.edge_service_provider()(self._repository, self._api_keys, self._edge_url)
-        if isinstance(edge, EdgeService):
-            edge._replaced = False  # a provider of your own may give the same one again
+        if isinstance(edge, EdgeService) and edge._replaced:  # a provider of your own may give the same one again
+            edge._times_reused += 1
+            edge._start_afresh()
         carry_on = getattr(edge, 'carry_on', None)
         if carry_on is not None:
             carry_on(self._user_context.header, self._user_context.attributes, self._was_started)
@@ -540,13 +541,22 @@ class FeatureHubConfig:
             if self._closed:
                 return _NoEdgeService()
             if self._edge_service is None:
-                edge = self._create_edge_service()
-                # a rejected key, or a stale environment, was the last connection's. one of your own that is used again,
-                # and has stopped, is still that one
-                new_connection = getattr(self._repository, 'new_connection', None)
-                if new_connection is not None and self._had_connection and \
-                        getattr(edge, '_stopped_for_good', False) is not True:
-                    tell_listeners.append(new_connection())
+                # a rejected key, or a stale environment, was the last connection's, and what is reported from here on is
+                # the new one's. one that can't be made changes nothing, nor does one of your own that is used again and
+                # has stopped, as it is still the last one
+                tell, undo = None, None  # a repository of your own keeps its flags
+                if self._had_connection and isinstance(self._repository, FeatureHubRepository):
+                    tell, undo = self._repository.new_connection()
+                try:
+                    edge = self._create_edge_service()
+                except BaseException:
+                    if undo is not None:
+                        undo()
+                    raise
+                if undo is not None and getattr(edge, '_stopped_for_good', False) is True:
+                    undo()
+                elif tell is not None:
+                    tell_listeners.append(tell)
                 self._had_connection = True
                 if self._user_context.mark():  # it asks for the current context, and what is held is an earlier one's
                     own = getattr(self._repository, '_change_context_with', None)
@@ -555,6 +565,8 @@ class FeatureHubConfig:
             edge = self._edge_service
         for tell in tell_listeners:
             tell()
+        if tell_listeners and self._edge_service is not edge:  # a listener has replaced it, or closed the config
+            return self.get_or_create_edge_service()
         return edge
 
     # what contexts fetch with: None once the config is closed

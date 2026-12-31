@@ -448,16 +448,28 @@ class FeatureHubRepository(InternalFeatureRepository):
 
     # for a connection that replaces another: it hasn't failed, nor been told that the environment is stale, so features
     # from it can make the repository Ready again (featurehub-protocol.yaml transport.replaced_connection.starts_afresh).
-    # the features held stay. returns what tells the listeners, if readiness changed
-    def new_connection(self) -> Callable[[], None]:
+    # the features held stay. called before it is made, as it may report something while it is. returns what tells the
+    # listeners, if readiness changed, and what puts it all back if the connection could not be made
+    def new_connection(self) -> Tuple[Callable[[], None], Callable[[], None]]:
         with self._lock:
             self._connection_number += 1
+            number, failed, stale = self._connection_number, self._connection_failed, self._environment_stale
             self._connection_failed = self._environment_stale = False
             changed = self._readiness == Readiness.Failed
             if changed:
                 self._readiness = Readiness.NotReady
             listeners = list(self._readiness_listeners) if changed else []
-        return lambda: self.__tell_readiness(listeners, Readiness.NotReady)
+
+        def undo():
+            with self._lock:
+                if self._connection_number != number:
+                    return
+                self._connection_number -= 1
+                self._connection_failed = self._connection_failed or failed
+                self._environment_stale = self._environment_stale or stale
+                if changed and self._readiness == Readiness.NotReady:
+                    self._readiness = Readiness.Failed
+        return lambda: self.__tell_readiness(listeners, Readiness.NotReady), undo
 
     # listener is called with the new readiness whenever it changes, and each time a full set of features leaves it
     # Ready. it is called at once with the current readiness. returns a function that removes the listener

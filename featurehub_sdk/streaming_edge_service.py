@@ -378,6 +378,16 @@ class StreamingEdgeClient(EdgeService):
         with self._lock:
             self._start()
 
+    def _start_afresh(self):
+        with self._lock:
+            last = self._streaming_thread
+            if last.ident is not None:
+                last.cancel()  # its close() may be yet to come
+                self._streaming_thread = _StreamingThread(self._edge_url, self._api_keys, self._repository,
+                                                          self._headers)
+                self._streaming_thread._edge = self
+            self._replaced = False
+
     # must be called holding self._lock
     def _start(self):
         thread = self._streaming_thread

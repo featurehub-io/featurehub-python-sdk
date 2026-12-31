@@ -84,6 +84,11 @@ class PollingRequest:
             self._context_number += 1
             return True
 
+    # for a new connection: a 304 is for the features the last one had
+    def forget_etag(self) -> None:
+        with self._lock:
+            self._etag = None
+
     @property
     def context_number(self) -> int:
         with self._lock:

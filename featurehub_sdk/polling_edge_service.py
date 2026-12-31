@@ -2,7 +2,7 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from featurehub_sdk import edge_service
 from featurehub_sdk.edge_service import EdgeService, _error_trace, _without_secrets
@@ -87,6 +87,8 @@ class PollingEdgeService(EdgeService):
         # poll() and context_change() ask the worker for a fetch (bumping _requested) and wait until a fetch that
         # started after their request has finished (_completed catches up). _cond guards all of this state.
         self._worker = None
+        # the workers of its earlier connections that are still waiting for an answer, which is no longer wanted
+        self._given_up: Set[threading.Thread] = set()
         self._cond = threading.Condition()
         self._wakeup = threading.Event()
         self._requested = 0
@@ -155,15 +157,16 @@ class PollingEdgeService(EdgeService):
             except Exception as err:  # a repository of your own: the key is rejected all the same
                 log.error("failed to tell the repository that featurehub rejected the API key: %s", _error_trace(err))
             with self._cond:
-                self._cancel = True
+                if not self._is_closed():  # a listener may have started it again
+                    self._cancel = True
             log.error("featurehub rejected the API key with status %s, stopped polling %s", result.status,
                       self._request.loggable_url)
         return result
 
     # whether it was closed while the request was in flight, so the response is no longer wanted. without self._cond, as
-    # the repository asks holding its own lock
+    # the repository asks holding its own lock. only the worker asks, and one that has been given up stays closed
     def _is_closed(self) -> bool:
-        return self._cancel or self._replaced
+        return self._cancel or self._replaced or threading.current_thread() in self._given_up
 
     def _still_wanted(self) -> bool:
         return not self._is_closed()
@@ -181,7 +184,7 @@ class PollingEdgeService(EdgeService):
         try:
             while True:
                 with self._cond:
-                    if self._finished():
+                    if threading.current_thread() in self._given_up or self._finished():
                         return
                     # cleared before reading _requested, so a request made from here on causes another fetch
                     self._wakeup.clear()
@@ -190,6 +193,8 @@ class PollingEdgeService(EdgeService):
                 result = self._get_updates()
 
                 with self._cond:
+                    if threading.current_thread() in self._given_up:  # the rest is another worker's
+                        return
                     # the context changed after this fetch was asked for, but before it was sent, so it was sent for the
                     # new one and is that one's request too (featurehub-protocol.yaml transport.one_connection)
                     if self._context_request is not None and result.context_number == self._request.context_number:
@@ -205,6 +210,7 @@ class PollingEdgeService(EdgeService):
                 self._wait_for_next_fetch()
         finally:
             with self._cond:
+                self._given_up.discard(threading.current_thread())
                 # only still set if the worker died unexpectedly, so waiters aren't left waiting on it
                 if self._worker is threading.current_thread():
                     self._worker = None
@@ -315,6 +321,25 @@ class PollingEdgeService(EdgeService):
                 self._poll()
             elif self._started and self._needs_refresh():
                 self._request_fetch()
+
+    # as it was when it was made. the worker, if a request is in flight, is given up, and a new one makes the next
+    def _start_afresh(self):
+        with self._cond:
+            if self._worker is not None and self._worker.is_alive():
+                self._given_up.add(self._worker)
+            self._worker = None
+            self._completed = self._requested
+            self._context_request = self._requested + 1
+            self._last_fetch = None
+            self._interval = self._configured_interval
+            self._cancel = self._stopped = self._invalid_key = False
+            self._started = self._carries_on = self._connected = self._single_fetch = False
+            forget_etag = getattr(self._request, 'forget_etag', None)
+            if forget_etag is not None:
+                forget_etag()
+            self._replaced = False
+            self._wakeup.set()
+            self._cond.notify_all()
 
     def carry_on(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]], started: bool):
         with self._cond:

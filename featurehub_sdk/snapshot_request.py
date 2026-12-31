@@ -81,6 +81,12 @@ class SnapshotRequest:
             self._url = snapshot_url(self._features_url, attributes if self._send_context else None)
             return True
 
+    # for a new connection: a 304 is for the features the last one had
+    def forget_etag(self) -> None:
+        with self._lock:
+            self._etag = None
+            self._etag_url = None
+
     @property
     def context_number(self) -> int:
         with self._lock:

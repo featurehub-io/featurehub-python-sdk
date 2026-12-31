@@ -317,7 +317,9 @@ def _encode_matches(pattern: re.Pattern, text: str) -> str:
 # decode, and others quote in an error (featurehub-protocol.yaml featurehub_edge.request_url.host_name_escapes). an IPv6
 # address can have one, as can a user name and a password. it has no scheme if that was left out
 def _check_host_name(url: str) -> None:
-    host = re.sub(r'^([^/?#]*:)?//', '', url).lstrip('/')
+    url = re.sub(r'^[\x00-\x20\s]+', '', re.sub('[\t\r\n]', '', url))  # which parsers ignore there
+    # any number of slashes, as many parsers take them, and a backslash for one
+    host = re.sub(r'^([^/\\?#]*:)?[/\\]+', '', url)
     host = re.split(r'[/?#]', host, maxsplit=1)[0].rpartition('@')[2]
     if '%' in host and not host.startswith('['):
         raise ValueError('the URL is not valid')
@@ -434,6 +436,8 @@ class EdgeService:
     # its config has closed it for good: it was replaced, or the config was closed. a context change that was about to
     # use it must not start it again
     _replaced = False
+    # how many times it has been given again, for a connection that replaces its own last one
+    _times_reused = 0
     # FeatureHub has rejected the key, or said that the environment is stale, so a change of context fetches nothing and
     # the features held stay an earlier context's
     _stopped_for_good = False
@@ -445,6 +449,11 @@ class EdgeService:
     # started: the one it replaces had been started, so reading a feature may start this one, if it polls passively
     def carry_on(self, header: Optional[str], attributes: Optional[Dict[str, List[str]]], started: bool):
         pass
+
+    # an edge_provider has given it again, for a connection that replaces its own last one: called before carry_on(). what
+    # that one had left (a rejected key, a stale environment, a request in flight) is not the new one's
+    def _start_afresh(self):
+        self._replaced = False
 
     # whether anything has asked it to fetch
     @property

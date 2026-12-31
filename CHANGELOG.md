@@ -163,7 +163,7 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.28.7, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.13.2
+        - aligned with featurehub-protocol.yaml 1.28.9, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.1
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
@@ -179,8 +179,20 @@
             - a connection that replaces one whose key was rejected, or whose environment was stale, starts afresh, however
               it is replaced: `connection_failed` and `environment_stale` are false again, and its features make the
               repository Ready. Only `close()` and `init()` did that. A listener is told again if it stops too
-            - a URL whose host name has a `%` in it is refused with a `ValueError`: it is most likely a mistyped password
+            - a URL whose host name has a `%` in it is refused with a `ValueError`: it is most likely a mistyped password.
+              That is so after any number of slashes or backslashes
             - an `edge_provider` may return the same edge service each time: it fetches again after `close()` and `init()`
+            - that is a new connection too: it starts again after a rejected key or a stale environment, and an answer
+              the last one was still waiting for is ignored
+            - the Redis store keeps a single feature that FeatureHub sent with the version already held, as the
+              repository does
+            - the Redis store writes FeatureHub's features at its next refresh if Redis was empty and writing them failed.
+              It stayed empty until a feature changed, so processes that only read it had none
+            - the Redis store keeps the features other processes add after its first write fails. It removed them if Redis
+              was empty when first read
+            - a custom edge service whose `context_change()` raises an error is told the context again when it is next built
+            - what a custom edge service reports while it is being created counts for the new connection, and a readiness
+              listener may replace the connection again when it is told that it has been replaced
             - a context changed after polling had stopped for good (a rejected key, or a stale environment) gets its own
               features from the next connection, even if their versions are lower
             - the Redis store keeps what FeatureHub sent last when a feature changes and its version doesn't
