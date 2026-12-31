@@ -608,7 +608,9 @@ class ServerEvalFeatureContext(ClientContext):
                     await edge.same_context()  # changed again meanwhile: the newest context's features are waited for
                 else:
                     edge.context_header = new_header
-                    if edge._makes_repository_stale is not True:
+                    # asked for again, after it failed: what a store has brought since is this context's, and stays in use
+                    # (featurehub-protocol.yaml polling_transport.context_changed.same_context)
+                    if edge._makes_repository_stale is not True and not self._user_context.is_marked(number):
                         self._repository.not_ready()
                     try:
                         await edge.context_change(new_header, attributes)

@@ -163,7 +163,7 @@
               server's own context's values; the snapshot client forgets its ETag when the context changes
             - REGEX patterns are read as JavaScript does in more cases: `[\w-.]`, `[^]`, `[]`, `[^\S\n]`, `{,2}` and
               needless escapes; `.` doesn't match any line end; and what only Python has, such as `(?i)`, never matches. A date-time whose offset has more than 59 minutes is not one
-        - aligned with featurehub-protocol.yaml 1.28.9, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.1
+        - aligned with featurehub-protocol.yaml 1.28.11, feature-snapshot-protocol.yaml 2.5.1, feature-store.yaml 1.14.3
           and rollout-strategies.yaml 2.1.5:
             - a server evaluated key (or `send_context=True`) is for one user, and that is now enforced: `build()` raises
               an `AnotherUserError`, which is a `ValueError`, for a context with another `user_key`, signing in and
@@ -192,7 +192,17 @@
               was empty when first read
             - a custom edge service whose `context_change()` raises an error is told the context again when it is next built
             - what a custom edge service reports while it is being created counts for the new connection, and a readiness
-              listener may replace the connection again when it is told that it has been replaced
+              listener may replace the connection again when it is told that it has been replaced. If a listener replaces
+              one that is still being created, only the newest is kept open
+            - a replacement that can't be created leaves listeners told of the failure it was to replace, and the config
+              `Stale` if it had brought features first
+            - replacing a rejected connection makes readiness `Stale`, not `NotReady`, if a store has brought features
+            - an `edge_provider` that returns nothing raises a `ValueError`
+            - a listener may wait for another thread that uses the config (to replace the connection, change the context or
+              read a feature). That could hang for good, as the SDK held a lock when it called some listeners
+            - building the same context again, after a custom edge service failed to fetch it, leaves the config `Ready` if a
+              store has brought features for it since
+            - the Redis store doesn't write back older versions than it saw when a write failed and Redis was then emptied
             - a context changed after polling had stopped for good (a rejected key, or a stale environment) gets its own
               features from the next connection, even if their versions are lower
             - the Redis store keeps what FeatureHub sent last when a feature changes and its version doesn't

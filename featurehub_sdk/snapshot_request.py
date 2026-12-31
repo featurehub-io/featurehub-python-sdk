@@ -5,7 +5,7 @@ from typing import Callable, Dict, List, Optional
 import urllib3
 
 from featurehub_sdk.edge_service import _encode_query, _env_seconds, _error_kind, _error_trace, _loggable_url, \
-    _no_retries, _parameters_without, _pool_manager, _request_headers, _request_within, _split_url
+    _no_retries, _parameters_without, _pool_manager, _request_headers, _request_within, _split_url, _without_secrets
 from featurehub_sdk.feature_snapshot import FeatureSnapshot, FeatureSnapshotFormatError, etag_for
 from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_current
 from featurehub_sdk.polling_request import FetchOutcome, FetchResult
@@ -36,6 +36,7 @@ class SnapshotRequest:
     # how long (in seconds) a request may take before it is abandoned, overridden by FEATUREHUB_POLLING_REQ_TIMEOUT
     TIMEOUT = 12.0
 
+    @_without_secrets
     def __init__(self, features_url: str, repository, headers: Optional[Dict[str, str]] = None,
                  send_context: bool = False):
         self._features_url = features_url

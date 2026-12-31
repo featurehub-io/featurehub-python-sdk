@@ -163,19 +163,16 @@ def _notify_current(repository: Any, superseded: Callable[[], bool], status: str
 
 # changes the context a connection fetches for, with change(), and makes the repository Stale if that returns True. for
 # FeatureHub's own repository it is one step, so features for the new context can't come in between and then be taken for
-# the old one's (featurehub-protocol.yaml providers.context_change.requests.early_answer). returns what change() did.
-# change() is called holding the repository's lock
-def _change_context(repository: Any, change: Callable[[], bool]) -> bool:
+# the old one's (featurehub-protocol.yaml providers.context_change.requests.early_answer). change() is called holding the
+# repository's lock. returns what tells the listeners, to be called without holding a lock, or None if change() returned
+# False. one of your own is told here, as it has to be before the features arrive
+def _change_context(repository: Any, change: Callable[[], bool]) -> Optional[Callable[[], None]]:
     if getattr(repository.not_ready, '__func__', None) is FeatureHubRepository.not_ready:
-        tell_listeners = repository._change_context_with(change)
-        if tell_listeners is None:
-            return False
-        tell_listeners()
-        return True
+        return repository._change_context_with(change)
     if not change():
-        return False
+        return None
     repository.not_ready()
-    return True
+    return lambda: None
 
 
 # the same, for an environment that is stale
@@ -210,6 +207,14 @@ class FeatureHubRepository(InternalFeatureRepository):
         self._connection_failed = False
         # how many connections have replaced another: an event is about the one there was when it was raised
         self._connection_number = 0
+        # the threads that are calling a listener, and how many each is in
+        self._telling: Dict[int, int] = {}
+        # how many connections are being made to replace another, and what tells the listeners that were not told of
+        # something because of that: it is true again if the connection can't be made
+        self._being_made = 0
+        self._untold: List[Callable[[], None]] = []
+        # a new connection has changed readiness, and the listeners are only told once it has been made
+        self._untold_readiness = False
         # a full set of features has been received, so a failure can no longer make readiness Failed
         self._had_features = False
         # notifications come from the edge service's thread while the application reads and listens on others
@@ -449,27 +454,55 @@ class FeatureHubRepository(InternalFeatureRepository):
     # for a connection that replaces another: it hasn't failed, nor been told that the environment is stale, so features
     # from it can make the repository Ready again (featurehub-protocol.yaml transport.replaced_connection.starts_afresh).
     # the features held stay. called before it is made, as it may report something while it is. returns what tells the
-    # listeners, if readiness changed, and what puts it all back if the connection could not be made
-    def new_connection(self) -> Tuple[Callable[[], None], Callable[[], None]]:
+    # listeners, if readiness changed, and what puts it all back if the connection could not be made, which returns what
+    # tells the listeners of that. one of the two has to be called
+    def new_connection(self) -> Tuple[Callable[[], None], Callable[[], Callable[[], None]]]:
         with self._lock:
             self._connection_number += 1
+            self._being_made += 1
             number, failed, stale = self._connection_number, self._connection_failed, self._environment_stale
             self._connection_failed = self._environment_stale = False
             changed = self._readiness == Readiness.Failed
+            # a store may have brought features since it failed
+            waiting = Readiness.Stale if self._had_features else Readiness.NotReady
             if changed:
-                self._readiness = Readiness.NotReady
-            listeners = list(self._readiness_listeners) if changed else []
+                self._readiness = waiting
+                self._untold_readiness = True
+
+        def tell():
+            with self._lock:
+                self.__made()
+                listeners = list(self._readiness_listeners) if self._untold_readiness else []
+                readiness = self._readiness
+            self.__tell_readiness(listeners, readiness)
 
         def undo():
             with self._lock:
-                if self._connection_number != number:
-                    return
-                self._connection_number -= 1
-                self._connection_failed = self._connection_failed or failed
-                self._environment_stale = self._environment_stale or stale
-                if changed and self._readiness == Readiness.NotReady:
-                    self._readiness = Readiness.Failed
-        return lambda: self.__tell_readiness(listeners, Readiness.NotReady), undo
+                listeners, untold = [], []
+                if self._connection_number == number:
+                    self._connection_number -= 1
+                    self._connection_failed = self._connection_failed or failed
+                    self._environment_stale = self._environment_stale or stale
+                    if changed and self._readiness == waiting:
+                        self._readiness = Readiness.Failed
+                        self._untold_readiness = False
+                    elif failed or stale:  # it brought features, which nothing will bring up to date
+                        listeners = self.__make_stale()
+                    untold, self._untold = self._untold, []
+                self.__made()
+
+            def tell_again():
+                self.__tell_readiness(listeners, Readiness.Stale)
+                for again in untold:
+                    again()
+            return tell_again
+        return tell, undo
+
+    # must be called holding self._lock. a connection has been made, or could not be
+    def __made(self):
+        self._being_made -= 1
+        if self._being_made == 0:
+            self._untold = []
 
     # listener is called with the new readiness whenever it changes, and each time a full set of features leaves it
     # Ready. it is called at once with the current readiness. returns a function that removes the listener
@@ -534,14 +567,28 @@ class FeatureHubRepository(InternalFeatureRepository):
     # is still true (featurehub-protocol.yaml repository.connection_events.still_true). all have been told of a
     # readiness that has changed since
     def __tell_readiness(self, listeners: List[ReadinessListener], readiness: Readiness):
-        for listener in listeners:
-            if self._readiness == readiness:
+        if listeners:
+            with self._lock:
+                if self._readiness == readiness:
+                    self._untold_readiness = False
+        for i, listener in enumerate(listeners):
+            with self._lock:
+                still_true = self._readiness == readiness
+                if not still_true and self._untold_readiness and self._being_made:
+                    rest = listeners[i:]
+                    self._untold.append(lambda: self.__tell_readiness(rest, readiness))
+                    return
+            if still_true:
                 self.__call_listener(listener, readiness)
 
     def __tell_event(self, listeners: List[EventListener], connection: int):
-        for listener in listeners:
-            if self._connection_number == connection:  # if it has been replaced, the new one's events are its own
-                self.__call_listener(listener)
+        for i, listener in enumerate(listeners):
+            with self._lock:
+                if self._connection_number != connection:  # it has been replaced, and the new one's events are its own
+                    if self._being_made:  # unless that can't be made
+                        self._untold.append(lambda: self.__tell_event(listeners[i:], connection))
+                    return
+            self.__call_listener(listener)
 
     def __call_listeners(self, listeners: list, *args):
         with self._lock:
@@ -549,13 +596,26 @@ class FeatureHubRepository(InternalFeatureRepository):
         for listener in listeners:
             self.__call_listener(listener, *args)
 
-    @staticmethod
-    def __call_listener(listener, *args):
+    # never holding a lock that something a listener calls, or waits for another thread to call, needs
+    # (featurehub-protocol.yaml repository.connection_events.no_locks)
+    def __call_listener(self, listener, *args):
+        thread = threading.get_ident()
+        with self._lock:
+            self._telling[thread] = self._telling.get(thread, 0) + 1
         try:
             listener(*args)
         except Exception:
             # one failing listener mustn't stop the others, or the edge service delivering the change
             log.exception("featurehub repository listener failed")
+        finally:
+            with self._lock:
+                self._telling[thread] -= 1
+                if not self._telling[thread]:
+                    del self._telling[thread]
+
+    # whether that thread is calling a listener
+    def _is_telling(self, thread: int) -> bool:
+        return thread in self._telling
 
     @property
     def environment_stale(self) -> bool:

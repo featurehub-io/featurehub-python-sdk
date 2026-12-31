@@ -1,6 +1,7 @@
 # featurehub-protocol.yaml 1.28.9 and feature-store.yaml 1.14.1: each test names the conformance check or rule it is for
 import asyncio
 import threading
+import traceback
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -12,7 +13,9 @@ from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_config import FeatureHubConfig
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
 from featurehub_sdk.polling_edge_service import PollingEdgeService
+from featurehub_sdk.polling_request import PollingRequest
 from featurehub_sdk.redis_store import RedisFeatureStore
+from featurehub_sdk.snapshot_request import SnapshotRequest
 from featurehub_sdk.streaming_edge_service import StreamingEdgeClient
 from featurehub_sdk.test import test_protocol_1_22 as before  # its test cases aren't imported, or they would run again
 from featurehub_sdk.test import test_protocol_1_28_6 as afresh
@@ -165,6 +168,20 @@ class HostNameTest(TestCase):  # featurehub_edge.request_url.host_name_escapes
                 FeatureUpdater(url, CLIENT_KEY)
 
 
+    # what an error reporter would send, for either request made without a config
+    def test_the_error_keeps_no_secrets(self):
+        for request in (lambda: PollingRequest('http://tofu%40x', [CLIENT_KEY], FeatureHubRepository(), {'chago': 'juad'}),
+                        lambda: SnapshotRequest('http://tofu%40x', FeatureHubRepository(), {'chago': 'juad'})):
+            with self.subTest():
+                try:
+                    request()
+                    self.fail('not refused')
+                except ValueError as err:
+                    kept = repr([frame.f_locals for frame, _ in traceback.walk_tb(err.__traceback__)][1:])
+                for secret in ('tofu', CLIENT_KEY, 'juad'):
+                    self.assertNotIn(secret, kept)
+
+
 class ReplacedStoreTest(afresh._ShortIntervals):  # replaced_connection.stores
     def test_a_store_goes_on(self):
         for status in (403, 236):
@@ -225,7 +242,9 @@ class OneUsersPlanTest(afresh._ShortIntervals):
                     context.attribute_values('plan', plan)
                     with self.assertRaises(OSError):
                         context.build_sync()
-                    self.assertNotEqual(config.repository().readiness, Readiness.Ready)
+                    # the last connection's features are still this plan's, unless it has changed
+                    self.assertEqual(config.repository().readiness, Readiness.NotReady if not replaced else
+                                     Readiness.Ready if plan == 'free' else Readiness.Stale)
                     context.build_sync()
                     self.assertEqual(made[-1].told, [_header(plan)] * 2)
                     self.assertEqual(context.feature('ling-orm').get_string, _header(plan))

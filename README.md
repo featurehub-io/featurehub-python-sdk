@@ -537,6 +537,10 @@ config.add_store(RedisFeatureStore(redis.Redis(host='localhost', port=6379)))
 asyncio.run(config.init())
 ```
 
+Add the store before anything starts getting features: call `add_store()` and then `init()`, and only then build
+contexts. A store that is attached later isn't given what FeatureHub has already sent. It can bring back the old key of a
+renamed feature, and it leaves an empty Redis empty until a feature next changes.
+
 It also takes a `url`, a key `prefix` (default `featurehub`), and how often to check for other processes' writes
 (`refresh_interval`, in seconds: more than 0, and 5 minutes by default).
 

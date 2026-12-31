@@ -408,24 +408,30 @@ class PollingEdgeService(EdgeService):
     # are kept. it returns once the features have arrived, the request has failed, or CONTEXT_CHANGE_LIMIT has passed
     async def context_change(self, header: str, attributes: Optional[Dict[str, List[str]]] = None):
         deadline = time.monotonic() + self.CONTEXT_CHANGE_LIMIT
-        with self._cond:
-            if self._replaced:
-                return
-            invalid_key = self._invalid_key
-            if self._stopped or invalid_key:  # nothing more comes
-                changed = self._request.change_context(header, attributes)
-            else:
-                changed = _change_context(self._repository, lambda: not self._replaced and
-                                          self._request.change_context(header, attributes))
-            if self._stopped:
-                return
-            if not changed:
-                # another thread has just asked for it: its request is this one's too, even if it has failed
-                request = None if invalid_key else self._context_request
-                invalid_key = False
-            elif not invalid_key:
-                request = self._fetch_context()
-                self._context_request = request
+        tell_listeners = None
+        try:
+            with self._cond:
+                if self._replaced:
+                    return
+                invalid_key = self._invalid_key
+                if self._stopped or invalid_key:  # nothing more comes
+                    changed = self._request.change_context(header, attributes)
+                else:
+                    tell_listeners = _change_context(self._repository, lambda: not self._replaced and
+                                                     self._request.change_context(header, attributes))
+                    changed = tell_listeners is not None
+                if self._stopped:
+                    return
+                if not changed:
+                    # another thread has just asked for it: its request is this one's too, even if it has failed
+                    request = None if invalid_key else self._context_request
+                    invalid_key = False
+                elif not invalid_key:
+                    request = self._fetch_context()
+                    self._context_request = request
+        finally:
+            if tell_listeners is not None:  # not holding self._cond. they are only told it if it is still so
+                tell_listeners()
         if invalid_key:  # don't try again with a key the server rejected (the repository already knows it failed)
             self._repository.notify("failed", None)
             return

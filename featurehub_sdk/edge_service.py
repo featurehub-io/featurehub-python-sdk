@@ -412,6 +412,16 @@ class _UserContext:
             self.header, self.attributes = header, attributes
             return self._number
 
+    # how many times it has changed
+    @property
+    def number(self) -> int:
+        return self._number
+
+    # whether the repository is known to be Stale for the context with this number, or to have had its features since
+    def is_marked(self, number: int) -> bool:
+        with self._lock:
+            return self._marked >= number
+
     # returns whether the repository has yet to be made Stale for the context with this number (the current one if
     # None), which the caller then does
     def mark(self, number: Optional[int] = None) -> bool:
