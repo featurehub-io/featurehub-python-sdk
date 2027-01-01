@@ -423,5 +423,5 @@ class ToldLateTest(TestCase):
         repository.register_readiness_listener(
             lambda readiness: repository.notify('features', [_f()]) if readiness == Readiness.NotReady else None)
         repository.register_readiness_listener(told.append)
-        repository.new_connection()[0]()
+        repository.new_connection()[0]()()
         self.assertEqual(told, [Readiness.Failed, Readiness.Ready])

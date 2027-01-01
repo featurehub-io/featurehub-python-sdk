@@ -169,6 +169,7 @@
         - a source whose name ends in `-store` is a store, one of your own included, and any other counts as FeatureHub: a
           Redis store now shares what a source of your own with another name brings
         - a custom edge service that brings a full set and then raises an error isn't told the same context again
+        - an `edge_provider` that gives an edge service again as it is being closed gets it closed first, and then used
         - a thread waiting for a connection to be made no longer waits once the config is closed or the connection replaced
         - init(wait_for_ready=...) carries on waiting if a listener replaces a connection that has failed
         - the SDK holds no lock when it logs, so a logger may use the SDK from another thread

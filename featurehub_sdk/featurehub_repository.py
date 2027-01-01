@@ -348,11 +348,6 @@ class FeatureHubRepository(InternalFeatureRepository):
                 finally:
                     with self._lock:
                         self._raw_updates_in_flight -= in_flight
-            # in the order the changes were made
-            told = self._listener_thread.add(tell) if readiness_listeners or any(events) or tells_changes or slow \
-                else None
-            if told is None:
-                self._raw_updates_in_flight -= in_flight
             # the SDK's own listeners are told at once, in the order the changes are made, and before any of the
             # application's. they are marked _quick: they return at once, and call nothing of the repository's or the
             # application's, which is why this lock can be held
@@ -362,6 +357,11 @@ class FeatureHubRepository(InternalFeatureRepository):
                     listener(raw)
                 except Exception as err:
                     errors.append(err)
+            # in the order the changes were made, and only now, as the listeners' thread may tell them at once
+            told = self._listener_thread.add(tell) if readiness_listeners or any(events) or tells_changes or slow \
+                else None
+            if told is None:
+                self._raw_updates_in_flight -= in_flight
         for err in errors:  # not holding the lock, as a logger may wait for another thread that uses this
             log.error("featurehub repository listener failed", exc_info=err)
         if status == 'features' and data is not None and not isinstance(data, list):
@@ -516,10 +516,10 @@ class FeatureHubRepository(InternalFeatureRepository):
 
     # for a connection that replaces another: it hasn't failed, nor been told that the environment is stale, so features
     # from it can make the repository Ready again (featurehub-protocol.yaml transport.replaced_connection.starts_afresh).
-    # the features held stay. called before it is made, as it may report something while it is. returns what tells the
-    # listeners, if readiness changed, and what puts it all back if the connection could not be made, which returns what
-    # tells the listeners of that. one of the two has to be called
-    def new_connection(self) -> Tuple[Callable[[], None], Callable[[], Callable[[], None]]]:
+    # the features held stay. called before it is made, as it may report something while it is. returns what to call once it
+    # has been made, in the same step as it is put to use, and what puts it all back if it could not be. one of the two has
+    # to be called, and what that returns tells the listeners
+    def new_connection(self) -> Tuple[Callable[[], Callable[[], None]], Callable[[], Callable[[], None]]]:
         with self._lock:
             previous = self._connection_number
             self._last_connection += 1
@@ -539,7 +539,7 @@ class FeatureHubRepository(InternalFeatureRepository):
                 self.__set_readiness(waiting)
                 self._untold_readiness = True
 
-        def tell():
+        def made():
             with self._lock:
                 self.__made()
                 # one that has been replaced already changes nothing: the newest one tells them
@@ -548,8 +548,7 @@ class FeatureHubRepository(InternalFeatureRepository):
                     self._before_making = None
                 listeners = list(self._readiness_listeners) if newest and self._untold_readiness else []
                 readiness = self._readiness
-            if listeners:
-                self.__tell(lambda: self.__tell_readiness(listeners, readiness))
+            return lambda: self.__tell(lambda: self.__tell_readiness(listeners, readiness)) if listeners else None
 
         def undo():
             with self._lock:
@@ -574,7 +573,7 @@ class FeatureHubRepository(InternalFeatureRepository):
                 for again in untold:
                     again()
             return lambda: self.__tell(tell_again) if listeners or told_early or untold else None
-        return tell, undo
+        return made, undo
 
     # around the making of a connection on this thread: what it reports is ignored once superseded() says that a newer one
     # has replaced it (featurehub-protocol.yaml repository.connection_events.superseded)

@@ -267,12 +267,16 @@ class StoreOrderTest(stores._Store):
 
 
 class ReadOnlyOrderTest(stores._Store):
-    # an older read is given to the repository last
-    def test_two_refreshes(self):
-        self._others_write(LING)
+    def _read_only(self):
         store = RedisFeatureStore(self.redis, backoff=0)
         self.addCleanup(store.close)
         asyncio.run(store.attach(FeatureStoreTarget(self.repo, 'http://edge/', before.KEY, read_only=True)))
+        return store
+
+    # an older read is given to the repository last
+    def test_two_refreshes(self):
+        self._others_write(LING)
+        store = self._read_only()
         self._others_write(dict(LING, version=2))
         real, reading = self.repo.replace_features, []
 

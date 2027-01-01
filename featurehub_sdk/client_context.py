@@ -585,6 +585,9 @@ class ServerEvalFeatureContext(ClientContext):
         # (featurehub-protocol.yaml polling_transport.context_changed.same_context)
         if edge._makes_repository_stale is True or self._user_context.is_marked(number):
             return True
+        # the features awaited from here on aren't those it was last asked for, so a listener that changes the context back
+        # to that one has to ask again
+        edge.context_header = None
         self._repository.not_ready()
         return self._user_context.number == number and \
             not (header == edge.context_header and edge.same_attributes(attributes))
@@ -614,7 +617,9 @@ class ServerEvalFeatureContext(ClientContext):
             try:
                 # compared with the context the edge service has, not one this object last sent: another context may
                 # have changed it since, and then these attributes have to be fetched again
-                if new_header == (edge.context_header or '') and edge.same_attributes(attributes):
+                # (until there has been a context, an empty one is what it starts with)
+                if (edge.context_header is not None or number == 0) and new_header == (edge.context_header or '') and \
+                        edge.same_attributes(attributes):
                     await edge.same_context()  # its features may still be on their way, or have failed to come
                 elif replaced is not None and edge.context_header is not None:
                     await edge.same_context()  # changed again meanwhile: the newest context's features are waited for

@@ -160,6 +160,9 @@ class RedisFeatureStore(FeatureStore):
         # counts the reads and writes: features that were read before the last one are not given to the repository. changed
         # holding self._updates
         self._latest = 0
+        # how many read-only refreshes are giving the repository what they read, and whether any were at the same time
+        self._giving = 0
+        self._overlapped = False
         # whether this process has ever read features from Redis, even if the write that read them then failed
         # (feature-store.yaml redis_store.attach.on_error.never_filled)
         self._found = False
@@ -447,7 +450,8 @@ class RedisFeatureStore(FeatureStore):
     # Redis has never had, as far as this process knows, is written
     def refresh(self):
         if self._read_only:
-            self._refresh_read_only()
+            while self._refresh_read_only():
+                pass
             return
         # once more after a write that found that another process had stored something
         while self._refresh_once():
@@ -501,6 +505,9 @@ class RedisFeatureStore(FeatureStore):
                 current = self._as_sent(_merge(self._unwritten, self._without_unremoved(features)))
                 self._latest += 1
                 this = self._latest
+            # until the repository has them. another thread that finds Redis as it was before them has to read it too, so that
+            # these don't replace that
+            self._last_sha = None
         # without holding self._operation, as it tells listeners.
         # not if FeatureHub has sent something since, which these would replace. writing that finds whether these
         # have anything the repository doesn't
@@ -525,7 +532,8 @@ class RedisFeatureStore(FeatureStore):
         return self._write(features) and self._last_sha is None
 
     # feature-store.yaml read_only.refresh. Redis failing, or having lost its features, leaves those held as they are
-    def _refresh_read_only(self):
+    # returns whether to refresh again, as an older read may have replaced a newer one
+    def _refresh_read_only(self) -> bool:
         with self._operating():
             try:
                 stored = self._read_if_new()
@@ -534,22 +542,34 @@ class RedisFeatureStore(FeatureStore):
                 raise
             self._reachable = True
             if stored is None or self._closing.is_set():
-                return
+                return False
             sha, features = stored
             self._latest += 1
             this = self._latest
+            self._last_sha = None  # as _refresh_once() does
+            self._giving += 1
+            self._overlapped = self._overlapped or self._giving > 1
         # the only source, so it replaces what is held, whatever the versions. not if another thread has read it since
-        if isinstance(self._repository, FeatureHubRepository):
-            self._repository.replace_features(features, SOURCE_REDIS_STORE, lambda: self._latest != this)
-        else:  # a repository of your own
-            replace = getattr(self._repository, 'replace_features', None) or \
-                (lambda *given: self._repository.notify('features', *given))
-            replace(features, SOURCE_REDIS_STORE)
+        try:
+            if isinstance(self._repository, FeatureHubRepository):
+                self._repository.replace_features(features, SOURCE_REDIS_STORE, lambda: self._latest != this)
+            else:  # a repository of your own
+                replace = getattr(self._repository, 'replace_features', None) or \
+                    (lambda *given: self._repository.notify('features', *given))
+                replace(features, SOURCE_REDIS_STORE)
+        finally:
+            with self._operating():
+                self._giving -= 1
+                last = self._giving == 0
+                overlapped = self._overlapped and not isinstance(self._repository, FeatureHubRepository)
+                if last:
+                    self._overlapped = False
         with self._operating():
+            if overlapped:  # one of your own can't check that: any of them may have been the last to give it its features
+                return last
             if self._latest == this:
                 self._last_sha = sha
-            elif not isinstance(self._repository, FeatureHubRepository):
-                self._last_sha = None  # either may have been the last to give it its features
+        return False
 
     # whether FeatureHub's updates are waiting to be written. if not, the repository is about to be given features, so
     # they are known: changed here, as no update can reach the repository in between
@@ -607,6 +627,7 @@ class RedisFeatureStore(FeatureStore):
                 with self._updates:
                     self._waiting.popleft()
                     if not written:
+                        self._latest += 1  # what a refresh has read, and not yet given the repository, is without it
                         self._remember_given_up(incoming, removed + gone + self._removing)
 
     # must be called holding self._updates. leaves out what a later update has already changed back
