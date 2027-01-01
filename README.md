@@ -526,6 +526,11 @@ A feature store keeps a copy of the features outside the repository, or supplies
 there before (or without) FeatureHub's. Add stores to the config before `init()`, which attaches them, in order, before
 it connects; `close()` closes them.
 
+If you write a store of your own, end the name of its source with `-store`, for example
+`repository.notify('features', features, 'my-cache-store')`. That tells the SDK that the features are a copy, which may be
+out of date. Features from a source with any other name count as FeatureHub's own, and a Redis store shares them with
+other processes.
+
 ### Redis
 
 `RedisFeatureStore` (install `featurehub-sdk[redis]`) shares one copy of an environment's features between processes:

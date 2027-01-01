@@ -24,7 +24,7 @@ except ImportError as e:  # pragma: no cover - only without the extra
 from featurehub_sdk.edge_service import _error_kind, _error_trace, _without_secrets
 from featurehub_sdk.feature_snapshot import features_sha, is_version
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
-from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, SOURCE_FEATUREHUB, SOURCE_REDIS_STORE, \
+from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, SOURCE_REDIS_STORE, is_store, \
     FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
 
 log = logging.getLogger('featurehub_sdk')
@@ -324,7 +324,7 @@ class RedisFeatureStore(FeatureStore):
     # only FeatureHub's own features are shared: not those this store loaded, which would be written straight back, nor
     # another store's (a local YAML file, say)
     def _on_update(self, update: RawFeatureUpdate) -> None:
-        if update.source != SOURCE_FEATUREHUB:
+        if is_store(update.source):
             return
         with self._updates:
             if self._known is None and isinstance(update, FeaturesReceived):

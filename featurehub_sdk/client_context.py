@@ -623,11 +623,14 @@ class ServerEvalFeatureContext(ClientContext):
                         await edge.same_context()
                 else:
                     edge.context_header = new_header
+                    answered = getattr(self._repository, '_sets_received', None)
                     try:
                         await edge.context_change(new_header, attributes)
                     except BaseException:
-                        # one of your own has no features for it, so it is told again when a context is next built
-                        if edge._makes_repository_stale is not True and edge.context_header == new_header:
+                        # one of your own has no features for it, so it is told again when a context is next built. unless
+                        # it had brought them by then
+                        if edge._makes_repository_stale is not True and edge.context_header == new_header and \
+                                getattr(self._repository, '_sets_received', None) == answered:
                             edge.context_header = None
                         raise
                     finally:

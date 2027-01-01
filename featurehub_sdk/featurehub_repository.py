@@ -11,7 +11,7 @@ from featurehub_sdk.feature_snapshot import FeatureSnapshot, are_strategies, fea
     snapshot_sha, etag_for
 from featurehub_sdk.client_context import x_featurehub_header
 from featurehub_sdk.feature_store import SOURCE_FEATUREHUB, SOURCE_LOCAL_YAML_STORE, SOURCE_REDIS_STORE, \
-    STORE_SOURCES, FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
+    is_store, FeaturesReceived, FeatureReceived, FeatureDeleted, RawFeatureUpdate
 from featurehub_sdk.fh_state_base_holder import FeatureStateHolder
 from featurehub_sdk.interceptors import ValueInterceptor, InterceptorValue
 from featurehub_sdk.listener_thread import ListenerThread
@@ -84,6 +84,8 @@ def _arrange(before: Dict[str, dict], data: List[dict], replaces: Replaces,
             if old_key is not None:
                 if feature_id in refused or (held['version'] > feature['version'] and replaces is _never):
                     kept.add(old_key)  # the second is a late update, from before it was renamed
+                    if late and feature_id not in refused:  # and what the store has under the new key is too
+                        taken.add(old_key)
                     continue
                 after.pop(old_key, None)
             arriving.append((feature, old_key))
@@ -264,7 +266,7 @@ class FeatureHubRepository(InternalFeatureRepository):
         # another feature: the held one was deleted, and one made again starts from a low version. a store's set may be
         # out of date, and a single feature may be a late update to the old one, so there the versions decide
         # (featurehub-protocol.yaml repository.update_rule_other_feature)
-        replaces = _another_feature if source not in STORE_SOURCES else _never
+        replaces = _another_feature if not is_store(source) else _never
         # a local file's features are for before FeatureHub's, or a read-only config's shared store's: as a full set they
         # would now remove all of those that are not in the file (feature-store.yaml yaml.store.after_featurehub)
         ignored = (lambda: self._featurehub_sent or self._only_source_sent) \
@@ -312,7 +314,7 @@ class FeatureHubRepository(InternalFeatureRepository):
     def __notify(self, status: str, data: Optional, source: str, unless: Optional[Callable[[], bool]] = None,
                  replaces: Replaces = _never) -> bool:
         raw = self.__raw_update(status, data, source)
-        in_flight = 1 if raw is not None and source == SOURCE_FEATUREHUB else 0
+        in_flight = 1 if raw is not None and not is_store(source) else 0
         with self._lock:
             if self.__is_superseded() or (unless is not None and unless()):
                 return False
@@ -443,13 +445,13 @@ class FeatureHubRepository(InternalFeatureRepository):
             # for the attributes before it (featurehub-protocol.yaml repository.update_rule_new_context)
             replaces_now = _always if self._awaiting_context else replaces
             late, before_renames = self._is_late(source, replaces), []
-            if source in STORE_SOURCES and replaces_now is _never:
+            if is_store(source) and replaces_now is _never:
                 data, before_renames = self.__without_renamed(data, late)
-            self.__update_features(_one_for_each_key(data, source == SOURCE_REDIS_STORE) + before_renames,
+            self.__update_features(_one_for_each_key(data, is_store(source)) + before_renames,
                                    replaces_now, full_set=True, late=late)
             self._had_features = True
             self._awaiting_context = False
-            if source not in STORE_SOURCES:
+            if not is_store(source):
                 self._featurehub_sent = self._featurehub_current = True
                 self._sets_received += 1
             elif replaces is _always:
@@ -475,7 +477,7 @@ class FeatureHubRepository(InternalFeatureRepository):
     # whether a store's features may be older than ones held at the same version (repository.out_of_date_store). not for
     # the only source of a read-only config
     def _is_late(self, source: str, replaces: Replaces) -> bool:
-        return self._featurehub_current and source in STORE_SOURCES and replaces is _never
+        return self._featurehub_current and is_store(source) and replaces is _never
 
     def mark_environment_stale(self):
         self._mark_environment_stale()
