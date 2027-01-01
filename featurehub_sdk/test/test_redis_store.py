@@ -224,7 +224,7 @@ class RedisStoreConformanceTest(TestCase):
         featurehub.start()
         self.assertTrue(applied.wait(5))
         store.refresh()
-        self.assertEqual(self._held(), ['ling:1', 'orm:1'])
+        self.assertIn('orm:1', self._held())  # tofu has come too if orm has been written by now
         carry_on.set()
         featurehub.join()
         store.flush()
@@ -374,7 +374,9 @@ class RedisStoreConformanceTest(TestCase):
             told.wait(5)
         self.redis.before_read = featurehub_answers
         self._attach()
-        self.assertEqual(self._held(), ['fiona:1'])
+        # the store knows of it, so what Redis has doesn't wait for a listener of the application's
+        self.assertTrue(told.is_set() and not carry_on.is_set())
+        self.assertEqual(self._held(), ['fiona:1', 'ling:1'])
         carry_on.set()
         featurehub.join()
         deadline = time.monotonic() + 5

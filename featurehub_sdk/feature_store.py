@@ -11,8 +11,13 @@ from typing import Optional, Union
 SOURCE_FEATUREHUB = 'featurehub-edge'
 SOURCE_REDIS_STORE = 'redis-store'
 SOURCE_LOCAL_YAML_STORE = 'local-yaml-store'
-# the sources that are stores: their features may be out of date
-STORE_SOURCES = (SOURCE_REDIS_STORE, SOURCE_LOCAL_YAML_STORE)
+
+
+# whether a source is a store, whose features may be out of date: its name ends in -store, an application's own included.
+# any other is FeatureHub, or stands for it (feature-store.yaml raw_feature_updates.which_are_stores)
+def is_store(source: str) -> bool:
+    return str(source).endswith('-store')
+
 
 # the environment id used when it can't be taken from an API key, as the TypeScript SDK does
 PLACEHOLDER_ENVIRONMENT_ID = '3ea0f571-c153-48bf-9543-df76c6f9ca50'

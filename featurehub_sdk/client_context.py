@@ -577,6 +577,21 @@ class ServerEvalFeatureContext(ClientContext):
         # the attributes last built, which it goes back to if other ones are refused
         self._built: Dict[str, List[Any]] = {}
 
+    # before an edge service that doesn't do so itself is told the context with this number. a listener that is told may
+    # change the context again there and then, or ask for the same one: returns False if that leaves nothing to tell it, as
+    # the older context must not be asked for after the newer one
+    def _make_stale(self, edge: EdgeService, header: str, attributes: Dict[str, List[str]], number: int) -> bool:
+        # asked for again, after it failed: what a store has brought since is this context's, and stays in use
+        # (featurehub-protocol.yaml polling_transport.context_changed.same_context)
+        if edge._makes_repository_stale is True or self._user_context.is_marked(number):
+            return True
+        # the features awaited from here on aren't those it was last asked for, so a listener that changes the context back
+        # to that one has to ask again
+        edge.context_header = None
+        self._repository.not_ready()
+        return self._user_context.number == number and \
+            not (header == edge.context_header and edge.same_attributes(attributes))
+
     # raises AnotherUserError if its user key isn't that of the config's one user (none, or an empty one, is an
     # anonymous user). nothing is requested, and the features stay as they are
     async def build(self) -> ClientContext:
@@ -589,32 +604,38 @@ class ServerEvalFeatureContext(ClientContext):
         # before asking which connection there is, so that one that replaces it from now on starts with this context
         number = self._user_context.change(new_header, attributes)
 
-        replaced = None
+        replaced, times = None, 0  # the edge service it was last given to, and how many times that had been reused
         while True:
             edge = self._current_edge if self._get_edge is None else self._get_edge()
             if edge is None:  # the config is closed, so nothing can be fetched: the last features are kept
                 if self._user_context.mark(number):  # but they are not for these attributes
                     self._repository.not_ready()
                 return self
-            this = (edge, getattr(edge, '_times_reused', 0))  # the same one may have been given again
-            if this == replaced:
+            reused = getattr(edge, '_times_reused', 0)
+            if edge is replaced and reused == times:  # not if the same one has been given again
                 return self
             try:
                 # compared with the context the edge service has, not one this object last sent: another context may
                 # have changed it since, and then these attributes have to be fetched again
-                if new_header == (edge.context_header or '') and edge.same_attributes(attributes):
+                # (until there has been a context, an empty one is what it starts with)
+                if (edge.context_header is not None or number == 0) and new_header == (edge.context_header or '') and \
+                        edge.same_attributes(attributes):
                     await edge.same_context()  # its features may still be on their way, or have failed to come
                 elif replaced is not None and edge.context_header is not None:
                     await edge.same_context()  # changed again meanwhile: the newest context's features are waited for
+                elif not self._make_stale(edge, new_header, attributes, number):
+                    if edge.context_header is not None:
+                        await edge.same_context()
                 else:
                     edge.context_header = new_header
-                    if edge._makes_repository_stale is not True:
-                        self._repository.not_ready()
+                    answered = getattr(self._repository, '_sets_received', None)
                     try:
                         await edge.context_change(new_header, attributes)
                     except BaseException:
-                        # one of your own has no features for it, so it is told again when a context is next built
-                        if edge._makes_repository_stale is not True and edge.context_header == new_header:
+                        # one of your own has no features for it, so it is told again when a context is next built. unless
+                        # it had brought them by then
+                        if edge._makes_repository_stale is not True and edge.context_header == new_header and \
+                                getattr(self._repository, '_sets_received', None) == answered:
                             edge.context_header = None
                         raise
                     finally:
@@ -623,7 +644,7 @@ class ServerEvalFeatureContext(ClientContext):
                             self._user_context.mark(number)
             finally:
                 _close_if_replaced(edge, self._get_edge)
-            replaced = this  # if it has been, the features are the new connection's to bring
+            replaced, times = edge, reused  # if it has been, the features are the new connection's to bring
 
     def build_sync(self) -> ClientContext:
         asyncio.run(self.build())

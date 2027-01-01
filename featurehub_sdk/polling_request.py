@@ -9,7 +9,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import urllib3
 
 from featurehub_sdk.edge_service import PROTOCOL_SDK_VERSION, _check_host_name, _edge_url, _env_seconds, _error_kind, \
-    _error_trace, _loggable_url, _no_retries, _pool_manager, _request_headers, _request_within, minimum_server_poll_interval
+    _error_trace, _loggable_url, _no_retries, _pool_manager, _request_headers, _request_within, _without_secrets, \
+    minimum_server_poll_interval
 from featurehub_sdk.featurehub_repository import FeatureHubRepository, _notify_current
 from featurehub_sdk.version import sdk_version
 
@@ -46,6 +47,7 @@ class PollingRequest:
     # FEATUREHUB_POLLING_REQ_TIMEOUT
     TIMEOUT = 12.0
 
+    @_without_secrets
     def __init__(self, edge_url: str, api_keys: List[str], repository: FeatureHubRepository,
                  headers: Optional[Dict[str, str]] = None):
         _check_host_name(edge_url)
@@ -146,9 +148,10 @@ class PollingRequest:
 
                 # only keep the etag once the body has been processed, otherwise a bad body would be followed by
                 # 304s for that etag and the features would never be fetched again. it belongs to the context it was
-                # fetched for, so it isn't kept if the context changed while the request was in flight
+                # fetched for, so it isn't kept if the context changed while the request was in flight, and to its
+                # connection, which may have been replaced while a listener was told
                 with self._lock:
-                    if 'etag' in resp.headers and self._context_number == number:
+                    if 'etag' in resp.headers and wanted() and self._context_number == number:
                         self._etag = resp.headers['etag']
 
                 # Cache-Control is for HTTP caches in front of Edge, never a polling interval: it is not read

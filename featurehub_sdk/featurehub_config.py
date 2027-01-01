@@ -7,6 +7,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import asyncio
 import threading
+from contextlib import nullcontext
 import time
 
 from featurehub_sdk.client_context import ClientContext, ClientEvalFeatureContext, ServerEvalFeatureContext, \
@@ -16,7 +17,7 @@ from featurehub_sdk.edge_service import EdgeService, parse_duration, _check_host
 from featurehub_sdk.feature_store import FeatureStoreRefusedError, FeatureStore, FeatureStoreTarget, environment_id_of
 from featurehub_sdk.feature_updater import FeatureUpdater
 from featurehub_sdk.featurehub_repository import FeatureHubRepository
-from typing import Dict, List, Callable, Optional
+from typing import Dict, List, Callable, Optional, Tuple
 from featurehub_sdk.polling_edge_service import PollingEdgeService, validate_poll_interval
 from featurehub_sdk.snapshot_request import SnapshotRequest
 from featurehub_sdk.streaming_edge_service import StreamingEdgeClient
@@ -65,6 +66,9 @@ class _Attachment:
                 self._ended.notify_all()
             raise
 
+
+# how long (in seconds) a connection waits for its edge service to have been closed, if it is being closed for an earlier one
+_CLOSING_LIMIT = 1.0
 
 _CONNECT_TYPES = ('active', 'passive', 'streaming')
 
@@ -228,6 +232,15 @@ class FeatureHubConfig:
         self._was_started = False
         self._headers = dict(headers) if headers else {}
         self._repository = repository if repository is not None else FeatureHubRepository()
+        # how many times the edge service has been taken away, to be replaced or closed, and which thread is making the one
+        # for each of those that has not been made yet
+        self._replacements = 0
+        self._making: Dict[int, int] = {}
+        self._made = threading.Condition(self._lock)
+        # the edge services being closed, with the thread that closes each, and those a provider has given for a connection
+        # that is still being made, with its number
+        self._closing_edges: List[Tuple[int, EdgeService]] = []
+        self._claimed: List[Tuple[int, EdgeService]] = []
         self._stores: List[FeatureStore] = []
         self._attachments: List[_Attachment] = []
         # the stores close() closes: those that attached, or may still. one that refused, or failed, may be another
@@ -511,63 +524,164 @@ class FeatureHubConfig:
             time.sleep(0.05)
         return self._repository.readiness
 
-    # uses the defined provider to make us an edge instance
-    def _create_edge_service(self) -> EdgeService:
-        # call to get the edge service method and then call that method with the parameters
-        # we don't store this result as Server Evaluated clients need new
-        edge = self.edge_service_provider()(self._repository, self._api_keys, self._edge_url)
-        if isinstance(edge, EdgeService) and edge._replaced:  # a provider of your own may give the same one again
-            edge._times_reused += 1
-            edge._start_afresh()
+    # tells an edge service the provider has just given which user it is for, unless it has already been replaced. returns
+    # the number of the context it was told
+    def _carry_on(self, edge: Optional[EdgeService], number: int) -> int:
+        with self._lock:
+            user, context = self._user_context, self._user_context.number
+            header, attributes, started = user.header, user.attributes, self._was_started
+            if self._replacements != number:
+                return context
+            if edge is None:  # one of your own: it isn't asked again (transport.replaced_connection.own_transport)
+                raise ValueError("the edge_provider returned nothing: it must return an edge service")
+            if isinstance(edge, EdgeService) and edge._replaced:  # a provider of your own may give the same one again
+                edge._times_reused += 1
+                edge._start_afresh()
         carry_on = getattr(edge, 'carry_on', None)
         if carry_on is not None:
-            carry_on(self._user_context.header, self._user_context.attributes, self._was_started)
-        return edge
+            carry_on(header, attributes, started)
+        return context
 
-    # must be called holding self._lock. returns the edge service to close, if there is one
+    # must be called holding self._lock. returns the edge service to give to _close_edge(), if there is one
     def _take_edge_service(self) -> Optional[EdgeService]:
         edge, self._edge_service = self._edge_service, None
+        self._replacements += 1
+        self._made.notify_all()  # nobody waits any longer for one that is still being made
         if edge is not None and getattr(edge, 'was_started', True):
             self._was_started = True
         if isinstance(edge, EdgeService):
             edge._replaced = True
+        if edge is not None:
+            self._closing_edges.append((threading.get_ident(), edge))
         return edge
 
     # checks to see if we already have an edge service, and if we don't, ask the provider to create
-    # one for us. once the config is closed it is one that never connects, until init() is called again
+    # one for us. once the config is closed it is one that never connects, until init() is called again.
+    # it is made without holding self._lock, as what it reports meanwhile is told to listeners, and one may close or replace
+    # it (featurehub-protocol.yaml repository.connection_events.no_locks). other threads wait for it to be made, which a
+    # listener doesn't hold up for long
     def get_or_create_edge_service(self) -> EdgeService:
-        tell_listeners = []
         with self._lock:
+            while self._edge_service is None and not self._closed and self._replacements in self._making:
+                if self._making[self._replacements] == threading.get_ident():  # the provider uses this config itself
+                    return _NoEdgeService()
+                self._made.wait()
             if self._closed:
                 return _NoEdgeService()
-            if self._edge_service is None:
-                # a rejected key, or a stale environment, was the last connection's, and what is reported from here on is
-                # the new one's. one that can't be made changes nothing, nor does one of your own that is used again and
-                # has stopped, as it is still the last one
-                tell, undo = None, None  # a repository of your own keeps its flags
-                if self._had_connection and isinstance(self._repository, FeatureHubRepository):
-                    tell, undo = self._repository.new_connection()
-                try:
-                    edge = self._create_edge_service()
-                except BaseException:
-                    if undo is not None:
-                        undo()
-                    raise
-                if undo is not None and getattr(edge, '_stopped_for_good', False) is True:
-                    undo()
-                elif tell is not None:
-                    tell_listeners.append(tell)
-                self._had_connection = True
-                if self._user_context.mark():  # it asks for the current context, and what is held is an earlier one's
-                    own = getattr(self._repository, '_change_context_with', None)
-                    tell_listeners.append(own(lambda: True) if own is not None else self._repository.not_ready)
-                self._edge_service = edge
-            edge = self._edge_service
+            if self._edge_service is not None:
+                return self._edge_service
+            number = self._replacements
+            self._making[number] = threading.get_ident()
+            # a rejected key, or a stale environment, was the last connection's, and what is reported from here on is
+            # the new one's. one that can't be made changes nothing, nor does one of your own that is used again and
+            # has stopped, as it is still the last one
+            made, undo = None, None  # a repository of your own keeps its flags
+            if self._had_connection and isinstance(self._repository, FeatureHubRepository):
+                made, undo = self._repository.new_connection()
+            self._had_connection = True
+
+        edge: Optional[EdgeService] = None
+        error: Optional[BaseException] = None
+        tell_listeners = []
+        try:
+            with self._reporting(number):
+                edge = self._edge_service_provider(self._repository, self._api_keys, self._edge_url)
+            self._claim(edge, number)
+            with self._reporting(number, edge):
+                context = self._carry_on(edge, number)
+        except BaseException as err:
+            error = err
+        while True:
+            with self._lock:
+                # what it reported while it was being made made a listener replace it, or close the config
+                superseded = self._replacements != number
+                if error is not None or superseded or context == self._user_context.number:
+                    self._making.pop(number, None)
+                    self._claimed = [e for e in self._claimed if e[0] != number]
+                    # before another thread makes the next one
+                    if undo is not None and (error is not None or getattr(edge, '_stopped_for_good', False) is True):
+                        tell_listeners.append(undo())
+                    elif made is not None:
+                        tell_listeners.append(made())
+                    if error is None and not superseded:
+                        self._edge_service = edge
+                        # it asks for the current context, and what is held is an earlier one's
+                        if self._user_context.mark():
+                            own = getattr(self._repository, '_change_context_with', None)
+                            tell_listeners.append(own(lambda: True) if own is not None else self._repository.not_ready)
+                    self._made.notify_all()
+                    break
+            try:
+                with self._reporting(number, edge):
+                    context = self._carry_on(edge, number)  # it was changed meanwhile
+            except BaseException as err:
+                error = err
         for tell in tell_listeners:
             tell()
+        if error is not None and not (superseded and isinstance(error, Exception)):
+            try:
+                if superseded:
+                    self._close_older(edge)
+                raise error
+            finally:
+                error = None  # or it and this frame would keep each other
+        if superseded:
+            return self._newest_instead_of(edge)
         if tell_listeners and self._edge_service is not edge:  # a listener has replaced it, or closed the config
             return self.get_or_create_edge_service()
         return edge
+
+    # only one connection stays open: closes one that was replaced while it was being made, unless it is the newest too
+    # (featurehub-protocol.yaml transport.replaced_connection.starts_afresh)
+    def _newest_instead_of(self, older: Optional[EdgeService]) -> EdgeService:
+        try:
+            return self.get_or_create_edge_service()
+        finally:
+            self._close_older(older)
+
+    # closes one that has been replaced, unless it has been given again and is in use, or is about to be
+    def _close_older(self, older: Optional[EdgeService]):
+        with self._lock:
+            if older is None or older is self._edge_service or any(e is older for _, e in self._claimed):
+                return
+            if isinstance(older, EdgeService):
+                older._replaced = True
+            self._closing_edges.append((threading.get_ident(), older))
+        self._close_edge(older, lambda: True)
+
+    # without holding self._lock, as it may be one of your own. it is in self._closing_edges. ignored: whether what it
+    # reports as it is closed is another connection's by now
+    def _close_edge(self, edge: EdgeService, ignored: Callable[[], bool]):
+        try:
+            with self._repository.making(ignored) if isinstance(self._repository, FeatureHubRepository) \
+                    else nullcontext():
+                edge.close()
+        finally:
+            with self._lock:
+                # by identity, as one of your own may be equal to another
+                thread = threading.get_ident()
+                self._closing_edges.pop(next(i for i, (by, e) in enumerate(self._closing_edges)
+                                             if e is edge and by == thread))
+                self._made.notify_all()
+
+    # an edge service that the provider has given for the connection with this number: it isn't closed for an earlier one
+    # from here on. if another thread is closing it, this waits until it has, though not for long
+    def _claim(self, edge: Optional[EdgeService], number: int):
+        with self._lock:
+            self._made.wait_for(lambda: not any(e is edge and thread != threading.get_ident()
+                                                for thread, e in self._closing_edges), _CLOSING_LIMIT)
+            self._claimed.append((number, edge))
+
+    def _is_replaced(self) -> bool:
+        return self._edge_service is not None or self._replacements in self._making
+
+    # around what makes the connection with this number: what it reports on this thread is ignored once another has replaced
+    # it, unless that one is the same object
+    def _reporting(self, number: int, edge: Optional[EdgeService] = None):
+        if not isinstance(self._repository, FeatureHubRepository):
+            return nullcontext()
+        return self._repository.making(lambda: self._replacements != number and
+                                       (edge is None or self._edge_service is not edge))
 
     # what contexts fetch with: None once the config is closed
     def _current_edge_service(self) -> Optional[EdgeService]:
@@ -594,7 +708,7 @@ class FeatureHubConfig:
             self._edge_service_provider = edge_provider
             edge = self._take_edge_service()
         if edge is not None:
-            edge.close()
+            self._close_edge(edge, self._is_replaced)
 
         return self._edge_service_provider
 
@@ -701,7 +815,7 @@ class FeatureHubConfig:
             self._closed = True
             edge = self._take_edge_service()
         if edge is not None:
-            edge.close()
+            self._close_edge(edge, self._is_replaced)
         with self._lock:
             closing = [_Attachment(store, closing=True) for store in self._ordered_stores()
                        if any(s is store for s in self._own_stores)]

@@ -142,6 +142,9 @@ specifications. Most applications need no code changes, but go through these ste
     before it fetches anything. If `header` isn't `None`, a context has already been built: set `context_header` to it,
     take the receiver for it, and send it with the first request. Otherwise, after a reconnection, the features are
     fetched without your user's context until it is built again.
+    If it reports anything while it is being made, do that on the thread your `edge_provider` was called on. If another
+    connection has replaced it by then, the SDK ignores the report, but it can't tell which connection a report made on
+    a thread of your own came from.
 
 14. **One user for each server evaluated key.** `build()` raises an `AnotherUserError` for a context with another
     `user_key` than the first one built, signing in and signing out included. Create a new `FeatureHubConfig` for another
@@ -332,8 +335,11 @@ already have use it. A closed Redis store can't be used again, so
 if the config has one (a read-only config always does), create a new config and store instead.
 
 You can also listen for these changes. Each register call returns a function that removes the listener. Listeners are
-called on the thread that delivered the change (usually the SDK's polling or streaming thread), so they should return
-quickly; an exception in one is logged and doesn't affect the others.
+called one at a time, in order, on a thread of the SDK's own (or, when you register one and there is already something to
+tell it, on yours). They should return quickly, as one that doesn't holds up the other listeners. Nothing else waits for
+a listener for more than about half a second, so if one takes longer, `build()`, `init()` or `close()` may return before
+it has finished. An exception in one is logged and doesn't affect the others. A listener that uses an asyncio event loop
+has to hand its work to that loop, with `loop.call_soon_threadsafe()` for example.
 
 `Readiness.Stale` means there are features to use, just as `Readiness.Ready` does. If you use a listener to wait for the
 first features, carry on for either: when the first features arrive and FeatureHub then stops sending updates, the
@@ -520,6 +526,11 @@ A feature store keeps a copy of the features outside the repository, or supplies
 there before (or without) FeatureHub's. Add stores to the config before `init()`, which attaches them, in order, before
 it connects; `close()` closes them.
 
+If you write a store of your own, end the name of its source with `-store`, for example
+`repository.notify('features', features, 'my-cache-store')`. That tells the SDK that the features are a copy, which may be
+out of date. Features from a source with any other name count as FeatureHub's own, and a Redis store shares them with
+other processes.
+
 ### Redis
 
 `RedisFeatureStore` (install `featurehub-sdk[redis]`) shares one copy of an environment's features between processes:
@@ -536,6 +547,10 @@ from featurehub_sdk.redis_store import RedisFeatureStore
 config.add_store(RedisFeatureStore(redis.Redis(host='localhost', port=6379)))
 asyncio.run(config.init())
 ```
+
+Add the store before anything starts getting features: call `add_store()` and then `init()`, and only then build
+contexts. A store that is attached later isn't given what FeatureHub has already sent. It can bring back the old key of a
+renamed feature, and it leaves an empty Redis empty until a feature next changes.
 
 It also takes a `url`, a key `prefix` (default `featurehub`), and how often to check for other processes' writes
 (`refresh_interval`, in seconds: more than 0, and 5 minutes by default).
